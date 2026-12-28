@@ -169,6 +169,40 @@ class GeoIpRouterTest {
         )
     }
 
+    // Task 6.1: сэмплы RU/IR из базовых списков должны быть исключены
+    // и не попадать ни в один маршрут TUN.
+    @Test
+    fun bundledRuAndIrSampleIpsAreExcludedAndAbsentFromTunnelRoutes() {
+        val assetsDir = findAssetsDir()
+        val ruText = File(assetsDir, "ru.cidr").readText()
+        val irText = File(assetsDir, "ir.cidr").readText()
+        val router = GeoIpRouter.fromCidrTexts(listOf(ruText, irText))
+        val exclusions = GeoIpRouter.parseCidrList(ruText) + GeoIpRouter.parseCidrList(irText)
+
+        val tunnelRoutes = router.allowedRoutes.ipv4Routes + router.allowedRoutes.ipv6Routes
+        exclusions.forEach { prefix ->
+            val sample = prefix.addressString
+            assertTrue("RU/IR IP $sample должен быть исключён", router.isExcluded(sample))
+            assertFalse("RU/IR IP $sample не должен попадать в маршрут TUN", isCoveredByAnyRoute(tunnelRoutes, sample))
+        }
+    }
+
+    private fun isCoveredByAnyRoute(routes: List<IpPrefix>, ip: String): Boolean {
+        val bytes = IpAddressCodec.parse(ip) ?: return false
+        val address = BigInteger(1, bytes)
+        // Покрытие проверяем только среди маршрутов той же семейства:
+        // маршруты IPv6 (например, ::/3) численно перекрывают все IPv4-адреса,
+        // поэтому сравнение интервалов разных семейств даёт ложное покрытие.
+        val familyRoutes = routes.filter { prefix ->
+            prefix.isIpv6 == (bytes.size == IpPrefix.IPV6_BYTES)
+        }
+        return familyRoutes.any { prefix ->
+            val start = prefix.addressAsBigInteger()
+            val size = BigInteger.ONE.shiftLeft(prefix.bitCount - prefix.prefixLength)
+            address >= start && address < start.add(size)
+        }
+    }
+
     private fun assertCoverage(
         bitCount: Int,
         excluded: List<IpPrefix>,
