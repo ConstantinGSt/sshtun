@@ -42,7 +42,7 @@ class SshTunnelManager(
     val localSocksPort: Int = DEFAULT_SOCKS_PORT,
     private val connectTimeoutMs: Int = DEFAULT_CONNECT_TIMEOUT_MS,
     private val serverRepository: ServerRepository? = null
-) {
+) : SshTunnel {
     init {
         // Прокси должен быть доступен только с loopback, иначе туннель откроется наружу.
         require(localSocksHost == "127.0.0.1" || localSocksHost == "::1") {
@@ -56,7 +56,7 @@ class SshTunnelManager(
     private val _connectionStatus = MutableStateFlow(ConnectionStatus.DISCONNECTED)
 
     /** Наблюдаемое состояние SSH-туннеля. */
-    val connectionStatus: StateFlow<ConnectionStatus> = _connectionStatus.asStateFlow()
+    override val connectionStatus: StateFlow<ConnectionStatus> = _connectionStatus.asStateFlow()
 
     @Volatile
     private var session: Session? = null
@@ -65,7 +65,7 @@ class SshTunnelManager(
     private var socksProxy: LocalSocks5Proxy? = null
 
     /** true, когда SSH-сессия активна и локальный SOCKS5-прокси принимает подключения. */
-    val isConnected: Boolean
+    override val isConnected: Boolean
         get() = session?.isConnected == true && socksProxy?.isRunning == true
 
     /**
@@ -75,7 +75,7 @@ class SshTunnelManager(
      * @throws IllegalArgumentException при некорректном профиле или несовпадении типа секрета.
      * @throws SshTunnelException при сетевой ошибке, ошибке авторизации или занятом порту.
      */
-    suspend fun connect(profile: ServerProfile, secret: ServerSecret): Unit =
+    override suspend fun connect(profile: ServerProfile, secret: ServerSecret): Unit =
         withContext(ioDispatcher) {
             validateCredentials(profile, secret)
             mutex.withLock {
@@ -117,7 +117,7 @@ class SshTunnelManager(
         }
 
     /** Закрывает локальный SOCKS5-прокси и SSH-сессию. Безопасно вызывать повторно. */
-    suspend fun disconnect() {
+    override suspend fun disconnect() {
         withContext(ioDispatcher) {
             mutex.withLock {
                 disconnectInternal()
@@ -202,6 +202,9 @@ class SshTunnelManager(
             // собственный HostKeyRepository с pinning ключа сервера.
             newSession.setConfig("StrictHostKeyChecking", "no")
             newSession.setTimeout(connectTimeoutMs)
+            // Агрессивный keep-alive: при «тишине» 2 интервала (10 сек) JSch разорвёт мёртвую сессию,
+            // после чего SshConnectionSupervisor инициирует переподключение.
+            applyKeepAliveSettings(newSession)
 
             when (secret) {
                 is ServerSecret.Password -> {
@@ -234,6 +237,17 @@ class SshTunnelManager(
         }
     }
 
+    /**
+     * Применяет keep-alive настройки JSch.
+     * Вынесено в отдельный метод, чтобы проверить значения в unit-тесте без реального подключения.
+     */
+    internal fun applyKeepAliveSettings(jschSession: Session) {
+        // Интервал отправки keep-alive пакетов — 5 секунд.
+        jschSession.setServerAliveInterval(SERVER_ALIVE_INTERVAL_MS)
+        // Разрыв сессии после 2 неотвеченных интервалов (10 секунд тишины).
+        jschSession.setServerAliveCountMax(SERVER_ALIVE_COUNT_MAX)
+    }
+
     /** Поставщик пароля для keyboard-interactive; значения не логируются. */
     private class PasswordUserInfo(private val password: String) : UserInfo {
         override fun getPassphrase(): String? = null
@@ -248,6 +262,8 @@ class SshTunnelManager(
         const val DEFAULT_SOCKS_HOST = "127.0.0.1"
         const val DEFAULT_SOCKS_PORT = 10808
         const val DEFAULT_CONNECT_TIMEOUT_MS = 15_000
+        const val SERVER_ALIVE_INTERVAL_MS = 5_000
+        const val SERVER_ALIVE_COUNT_MAX = 2
         private const val IDENTITY_NAME = "proxyssh-key"
     }
 }

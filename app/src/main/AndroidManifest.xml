@@ -3,6 +3,8 @@
 
     <!-- Разрешение на исходящее SSH-подключение к серверу (вне TUN-интерфейса). -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Мониторинг активной сети (Wi-Fi/LTE) для автопереподключения SSH-сессии. -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <application
         android:allowBackup="false"

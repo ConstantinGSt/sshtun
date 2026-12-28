@@ -1,5 +1,6 @@
 package com.proxyssh.service.ssh
 
+import com.jcraft.jsch.JSch
 import com.proxyssh.domain.models.AuthType
 import com.proxyssh.domain.models.ConnectionStatus
 import com.proxyssh.domain.models.ServerProfile
@@ -53,6 +54,20 @@ class SshTunnelManagerTest {
         assertThrows(IllegalArgumentException::class.java) {
             SshTunnelManager(localSocksHost = "0.0.0.0")
         }
+    }
+
+    @Test
+    fun configuresAggressiveServerAliveKeepAlive() {
+        val manager = SshTunnelManager()
+        // Сессия JSch без connect(): проверяем только применение keep-alive настроек.
+        val session = JSch().getSession("tester", "127.0.0.1", 2222)
+
+        manager.applyKeepAliveSettings(session)
+
+        assertEquals(5_000, session.serverAliveInterval)
+        assertEquals(2, session.serverAliveCountMax)
+        assertEquals(5_000, SshTunnelManager.SERVER_ALIVE_INTERVAL_MS)
+        assertEquals(2, SshTunnelManager.SERVER_ALIVE_COUNT_MAX)
     }
 
     @Test
