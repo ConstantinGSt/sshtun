@@ -39,6 +39,44 @@ internal object IpRouteCalculator {
     }
 
     /**
+     * Подбирает уровень укрупнения исключений так, чтобы одновременно:
+     * - число укрупнённых исключений (для API 33+ excludeRoute) <= [maxExcludedRoutes]
+     * - число инвертированных разрешённых маршрутов (для API 26-32 addRoute) <= [maxAllowedRoutes]
+     *
+     * Начинаем с [maxPrefixLength] (максимальная детализация) и при необходимости укрупняем дальше
+     * (уменьшаем длину префикса). Укрупнение только РАСШИРЯЕТ исключения — RU/IR никогда не попадёт
+     * в туннель; ценой может стать обход туннеля для части соседних не-RU/IR адресов.
+     *
+     * @return Pair(укрупнённые исключения, инвертированные разрешённые маршруты).
+     */
+    fun coarsenForVpn(
+        bitCount: Int,
+        exclusions: List<IpPrefix>,
+        maxPrefixLength: Int,
+        maxExcludedRoutes: Int,
+        maxAllowedRoutes: Int
+    ): Pair<List<IpPrefix>, List<IpPrefix>> {
+        if (exclusions.isEmpty()) {
+            // Нет исключений — весь трафик в туннель (один маршрут /0 на семейство).
+            val universe = listOf(IpPrefix.of(ByteArray(bitCount / BITS_PER_BYTE), 0))
+            return emptyList<IpPrefix>() to universe
+        }
+        var limit = maxPrefixLength.coerceAtMost(bitCount)
+        while (limit >= 0) {
+            val coarsened = coarsenPrefixes(exclusions, limit)
+            val allowed = subtractFromUniverse(bitCount, coarsened)
+            // Оба ограничения должны выполняться одновременно для выбранного уровня.
+            if (coarsened.size <= maxExcludedRoutes && allowed.size <= maxAllowedRoutes) {
+                return coarsened to allowed
+            }
+            limit--
+        }
+        // Теоретически недостижимо: limit==0 даёт не более одного исключения /0 и пустой complement.
+        val allExcluded = listOf(IpPrefix.of(ByteArray(bitCount / BITS_PER_BYTE), 0))
+        return allExcluded to emptyList()
+    }
+
+    /**
      * Объединяет произвольный набор префиксов в минимальный канонический набор CIDR
      * (без пересечений, соседних блоков и дубликатов).
      */

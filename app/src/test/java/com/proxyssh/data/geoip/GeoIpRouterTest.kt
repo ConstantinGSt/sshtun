@@ -187,6 +187,42 @@ class GeoIpRouterTest {
         }
     }
 
+    // Task 10.2: итоговое количество маршрутов для любой версии Android не должно превышать 3000,
+    // иначе VpnService.Builder.establish() падает с TransactionTooLargeException (лимит Binder ~1 МБ).
+    @Test
+    fun routeCountStaysUnderBinderLimitForAnyAndroidVersion() {
+        val assetsDir = findAssetsDir()
+        val ruText = File(assetsDir, "ru.cidr").readText()
+        val irText = File(assetsDir, "ir.cidr").readText()
+        val router = GeoIpRouter.fromCidrTexts(listOf(ruText, irText))
+
+        val allowed = router.coarsenedAllowedRoutes
+        val excluded = router.coarsenedExcludedRoutes
+
+        // API 26-32: excludeRoute недоступен, в Builder передаются инвертированные разрешённые маршруты.
+        val api26RouteCount = allowed.totalRouteCount
+        // API 33+: addRoute(0.0.0.0/0) + addRoute(::/0) + excludeRoute() для каждого RU/IR CIDR.
+        val api33RouteCount = 2 + excluded.totalRouteCount
+
+        // Лимит Binder-транзакции для VpnService.Builder.establish() ~1 МБ;
+        // 3000 маршрутов дают запас по размеру Parcel.
+        val maxRoutes = 3000
+        assertTrue(
+            "API 26-32: слишком много маршрутов ($api26RouteCount > $maxRoutes), риск TransactionTooLargeException",
+            api26RouteCount <= maxRoutes
+        )
+        assertTrue(
+            "API 33+: слишком много маршрутов/исключений ($api33RouteCount > $maxRoutes), риск TransactionTooLargeException",
+            api33RouteCount <= maxRoutes
+        )
+
+        // Санити-проверка: планы не пустые и содержат оба семейства адресов.
+        assertTrue("IPv4 разрешённые маршруты (API 26-32) не должны быть пустыми", allowed.ipv4Routes.isNotEmpty())
+        assertTrue("IPv6 разрешённые маршруты (API 26-32) не должны быть пустыми", allowed.ipv6Routes.isNotEmpty())
+        assertTrue("IPv4 исключения RU/IR (API 33+) не должны быть пустыми", excluded.ipv4Routes.isNotEmpty())
+        assertTrue("IPv6 исключения RU/IR (API 33+) не должны быть пустыми", excluded.ipv6Routes.isNotEmpty())
+    }
+
     private fun isCoveredByAnyRoute(routes: List<IpPrefix>, ip: String): Boolean {
         val bytes = IpAddressCodec.parse(ip) ?: return false
         val address = BigInteger(1, bytes)

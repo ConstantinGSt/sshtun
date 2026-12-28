@@ -112,17 +112,33 @@ class GeoIpRouter private constructor(
                 ipv6Routes = IpRouteCalculator.subtractFromUniverse(IPV6_BIT_COUNT, ipv6Exclusions)
             )
 
-            // Укрупнённые исключения (для API 33+ excludeRoute и для компактного инвертирования на API 26-32).
-            val coarsenedIpv4Exclusions = IpRouteCalculator.coarsenPrefixes(ipv4Exclusions, MAX_IPV4_EXCLUSION_PREFIX)
-            val coarsenedIpv6Exclusions = IpRouteCalculator.coarsenPrefixes(ipv6Exclusions, MAX_IPV6_EXCLUSION_PREFIX)
+            // Адаптивное укрупнение исключений (Task 10.1/10.2):
+            // стартуем с /16 (IPv4) и /32 (IPv6), при необходимости укрупняем сильнее,
+            // чтобы суммарное число маршрутов укладывалось в Binder-лимит (~1 МБ) на любой версии Android.
+            // Укрупнение только расширяет исключения: RU/IR никогда не попадёт в туннель.
+            val (coarsenedIpv4Exclusions, coarsenedIpv4Allowed) = IpRouteCalculator.coarsenForVpn(
+                bitCount = IPV4_BIT_COUNT,
+                exclusions = ipv4Exclusions,
+                maxPrefixLength = MAX_IPV4_EXCLUSION_PREFIX,
+                maxExcludedRoutes = MAX_TOTAL_ROUTES - 2 - IPV6_ROUTE_BUDGET_RESERVE,
+                maxAllowedRoutes = MAX_TOTAL_ROUTES - IPV6_ROUTE_BUDGET_RESERVE
+            )
+            val (coarsenedIpv6Exclusions, coarsenedIpv6Allowed) = IpRouteCalculator.coarsenForVpn(
+                bitCount = IPV6_BIT_COUNT,
+                exclusions = ipv6Exclusions,
+                maxPrefixLength = MAX_IPV6_EXCLUSION_PREFIX,
+                maxExcludedRoutes = MAX_TOTAL_ROUTES - 2 - coarsenedIpv4Exclusions.size,
+                maxAllowedRoutes = MAX_TOTAL_ROUTES - coarsenedIpv4Allowed.size
+            )
+
             val coarsenedExcludedPlan = GeoIpRoutePlan(
                 ipv4Routes = coarsenedIpv4Exclusions,
                 ipv6Routes = coarsenedIpv6Exclusions
             )
             // Компактные разрешённые маршруты (для API 26-32, где excludeRoute недоступен).
             val coarsenedAllowedPlan = GeoIpRoutePlan(
-                ipv4Routes = IpRouteCalculator.subtractFromUniverse(IPV4_BIT_COUNT, coarsenedIpv4Exclusions),
-                ipv6Routes = IpRouteCalculator.subtractFromUniverse(IPV6_BIT_COUNT, coarsenedIpv6Exclusions)
+                ipv4Routes = coarsenedIpv4Allowed,
+                ipv6Routes = coarsenedIpv6Allowed
             )
 
             return GeoIpRouter(ipv4Intervals, ipv6Intervals, plan, coarsenedAllowedPlan, coarsenedExcludedPlan)
@@ -153,10 +169,19 @@ class GeoIpRouter private constructor(
 
         /**
          * Максимальная детализация (длина префикса) для исключений RU/IR.
-         * /16 для IPv4 и /32 для IPv6 дают < 2500 исключений и < 3000 инвертированных маршрутов,
-         * что укладывается в лимит Binder-транзакции (1 МБ) у VpnService.Builder.establish().
+         * Это верхняя граница (старт адаптивного укрупнения): при необходимости алгоритм
+         * автоматически уменьшит детализацию, чтобы уложиться в [MAX_TOTAL_ROUTES].
          */
         const val MAX_IPV4_EXCLUSION_PREFIX: Int = 16
         const val MAX_IPV6_EXCLUSION_PREFIX: Int = 32
+
+        /**
+         * Максимальное суммарное число маршрутов, передаваемых в VpnService.Builder.establish().
+         * Лимит Binder-транзакции ~1 МБ; 3000 маршрутов дают безопасный запас по размеру Parcel.
+         */
+        const val MAX_TOTAL_ROUTES: Int = 3000
+
+        // Резерв бюджета под IPv6 при распределении лимита маршрутов между семействами адресов.
+        private const val IPV6_ROUTE_BUDGET_RESERVE: Int = 200
     }
 }
