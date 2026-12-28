@@ -53,6 +53,13 @@ android {
             // jsch и jspecify содержат одинаковый служебный OSGI-манифест в multi-release JAR.
             excludes += "META-INF/versions/9/OSGI-INF/MANIFEST.MF"
         }
+        // Task 7.2: в APK включаем только ARM ABI — .so для arm64-v8a (64-битные устройства)
+        // и armeabi-v7a (32-битный userspace на Unisoc T606). Из AAR зависимости tun2socks
+        // попадают jni/<abi>/libgojni.so для x86/x86_64 — их исключаем из пакета.
+        jniLibs {
+            excludes += "lib/x86/*.so"
+            excludes += "lib/x86_64/*.so"
+        }
     }
 }
 
