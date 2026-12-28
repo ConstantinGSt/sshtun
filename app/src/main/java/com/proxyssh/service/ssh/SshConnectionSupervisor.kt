@@ -5,6 +5,7 @@ import com.proxyssh.domain.models.ServerProfile
 import com.proxyssh.domain.models.ServerSecret
 import com.proxyssh.service.network.NetworkEvent
 import com.proxyssh.service.network.NetworkMonitor
+import com.proxyssh.util.AppLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -96,6 +97,7 @@ class SshConnectionSupervisor(
 
                 activeCredentials = profile to secret
                 _connectionStatus.value = ConnectionStatus.CONNECTING
+                AppLogger.i(TAG, "Супервизор: запуск подключения SSH и мониторинга сети")
 
                 try {
                     networkMonitor.start()
@@ -109,13 +111,16 @@ class SshConnectionSupervisor(
                     // Если за время connect пользователь успел вызвать disconnect, не выставляем CONNECTED.
                     if (activeCredentials != null) {
                         _connectionStatus.value = ConnectionStatus.CONNECTED
+                        AppLogger.i(TAG, "Супервизор: соединение установлено, health-check активен")
                     } else {
                         withContext(NonCancellable) { runCatching { tunnel.disconnect() } }
                     }
                 } catch (e: CancellationException) {
+                    AppLogger.w(TAG, "Супервизор: подключение отменено")
                     resetLocked()
                     throw e
                 } catch (e: Exception) {
+                    AppLogger.e(TAG, "Супервизор: ошибка первичного подключения: ${e.javaClass.simpleName}", e)
                     resetLocked()
                     throw e
                 }
@@ -177,11 +182,15 @@ class SshConnectionSupervisor(
                 lastNetworkId = event.networkId
                 // Смена идентификатора сети = переключение Wi-Fi <-> Mobile Data.
                 if (previousNetworkId != null && previousNetworkId != event.networkId) {
+                    AppLogger.w(TAG, "Супервизор: смена сети (Wi-Fi <-> Mobile), требуется реконнект")
                     requestReconnectIfActive(resetBackoff = true)
+                } else {
+                    AppLogger.i(TAG, "Супервизор: сеть доступна")
                 }
             }
             NetworkEvent.Unavailable -> {
                 lastNetworkId = null
+                AppLogger.w(TAG, "Супервизор: сеть потеряна, ожидаем восстановления")
                 requestReconnectIfActive(resetBackoff = true)
             }
         }
@@ -202,6 +211,7 @@ class SshConnectionSupervisor(
         if (activeCredentials == null) return
         _connectionStatus.value = ConnectionStatus.RECONNECTING
         if (resetBackoff) backoff.reset()
+        AppLogger.w(TAG, "Супервизор: реконнект SSH (resetBackoff=$resetBackoff)")
 
         // Предыдущий цикл мог висеть в задержке/подключении — отменяем и стартуем заново.
         reconnectJob?.cancel()
@@ -228,6 +238,7 @@ class SshConnectionSupervisor(
             try {
                 // ВАЖНО: SshTunnelManager.connect сам закрывает старую сессию/прокси,
                 // поэтому все сетевые операции проходят строго на ioDispatcher.
+                AppLogger.i(TAG, "Супервизор: попытка реконнекта SSH...")
                 tunnel.connect(credentials.first, credentials.second)
                 if (activeCredentials == null) {
                     withContext(NonCancellable) { runCatching { tunnel.disconnect() } }
@@ -235,13 +246,16 @@ class SshConnectionSupervisor(
                 }
                 backoff.reset()
                 _connectionStatus.value = ConnectionStatus.CONNECTED
+                AppLogger.i(TAG, "Супервизор: реконнект успешен")
                 return
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {
+            } catch (e: Exception) {
                 // Ошибка сети/авторизации/занятого порта: держим RECONNECTING и ждём backoff.
+                val delayMs = backoff.nextDelayMillis()
+                AppLogger.w(TAG, "Супервизор: реконнект не удался (${e.javaClass.simpleName}), повтор через ${delayMs}мс")
                 _connectionStatus.value = ConnectionStatus.RECONNECTING
-                delay(backoff.nextDelayMillis())
+                delay(delayMs)
             }
         }
     }
@@ -259,5 +273,6 @@ class SshConnectionSupervisor(
     companion object {
         /** Период проверки живости SSH-сессии (меньше 10-секундного keep-alive таймаута). */
         const val DEFAULT_HEALTH_CHECK_INTERVAL_MS = 1_000L
+        private const val TAG = "SshSupervisor"
     }
 }

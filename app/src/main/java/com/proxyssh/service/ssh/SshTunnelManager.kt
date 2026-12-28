@@ -9,6 +9,7 @@ import com.proxyssh.domain.models.ServerProfile
 import com.proxyssh.domain.models.ServerSecret
 import com.proxyssh.domain.repository.ServerRepository
 import com.proxyssh.domain.validation.HostValidator
+import com.proxyssh.util.AppLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -77,7 +78,10 @@ class SshTunnelManager(
      */
     override suspend fun connect(profile: ServerProfile, secret: ServerSecret): Unit =
         withContext(ioDispatcher) {
+            // Логируем только этапы, без адресов/логинов/секретов (защита от утечки).
+            AppLogger.i(TAG, "Инициализация SSH-подключения (тип авторизации: ${profile.authType})")
             validateCredentials(profile, secret)
+            AppLogger.i(TAG, "Параметры профиля и секрет прошли проверку")
             mutex.withLock {
                 disconnectInternal()
                 _connectionStatus.value = ConnectionStatus.CONNECTING
@@ -85,7 +89,10 @@ class SshTunnelManager(
                 var newSession: Session? = null
                 var newProxy: LocalSocks5Proxy? = null
                 try {
+                    AppLogger.i(TAG, "TCP-подключение к SSH-серверу...")
                     newSession = createAndConnectSession(profile, secret)
+                    AppLogger.i(TAG, "SSH-сессия установлена, аутентификация выполнена")
+                    AppLogger.i(TAG, "Запуск локального SOCKS5-прокси на $localSocksHost:$localSocksPort ...")
                     newProxy = LocalSocks5Proxy(
                         session = newSession,
                         bindHost = localSocksHost,
@@ -94,6 +101,7 @@ class SshTunnelManager(
                         connectTimeoutMs = connectTimeoutMs
                     )
                     newProxy.start()
+                    AppLogger.i(TAG, "Локальный SOCKS5-прокси запущен")
 
                     // Авторизация и прокси подняты: фиксируем успех в репозитории,
                     // чтобы залочить пароль/ключ (после ошибки записи соединение откатится).
@@ -102,14 +110,19 @@ class SshTunnelManager(
                     session = newSession
                     socksProxy = newProxy
                     _connectionStatus.value = ConnectionStatus.CONNECTED
+                    AppLogger.i(TAG, "SSH-туннель успешно подключён")
                 } catch (e: CancellationException) {
                     // При отмене корутины не оставляем полуоткрытую сессию/сокет.
+                    AppLogger.w(TAG, "Подключение SSH отменено")
                     cleanupQuietly(newProxy, newSession)
                     _connectionStatus.value = ConnectionStatus.DISCONNECTED
                     throw e
                 } catch (e: Exception) {
                     cleanupQuietly(newProxy, newSession)
                     _connectionStatus.value = ConnectionStatus.DISCONNECTED
+                    // Не логируем исходное исключение напрямую в message (может содержать секреты),
+                    // но передаём throwable в AppLogger, где оно будет санитизировано.
+                    AppLogger.e(TAG, "Ошибка подключения SSH: ${e.javaClass.simpleName}", e)
                     if (e is SshTunnelException) throw e
                     throw SshTunnelException("Не удалось подключиться к SSH-серверу", e)
                 }
@@ -120,8 +133,10 @@ class SshTunnelManager(
     override suspend fun disconnect() {
         withContext(ioDispatcher) {
             mutex.withLock {
+                AppLogger.i(TAG, "Отключение SSH-туннеля и локального SOCKS5-прокси")
                 disconnectInternal()
                 _connectionStatus.value = ConnectionStatus.DISCONNECTED
+                AppLogger.i(TAG, "SSH-туннель отключён")
             }
         }
     }
@@ -138,6 +153,7 @@ class SshTunnelManager(
         if (profile.isLocked) return
         // Репозиторий может отсутствовать только в изолированных тестах/сценариях без БД.
         serverRepository?.markServerAsVerified(profile.id)
+        AppLogger.i(TAG, "Профиль подтверждён первой успешной авторизацией: секрет помечен как залоченный")
     }
 
     private fun disconnectInternal() {
@@ -265,5 +281,6 @@ class SshTunnelManager(
         const val SERVER_ALIVE_INTERVAL_MS = 5_000
         const val SERVER_ALIVE_COUNT_MAX = 2
         private const val IDENTITY_NAME = "proxyssh-key"
+        private const val TAG = "SshTunnel"
     }
 }

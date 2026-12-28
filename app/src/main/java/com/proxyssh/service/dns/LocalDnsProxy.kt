@@ -1,5 +1,6 @@
 package com.proxyssh.service.dns
 
+import com.proxyssh.util.AppLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -97,18 +98,21 @@ class LocalDnsProxy(
     /** Привязывает UDP-сокет и запускает обработку DNS-запросов. */
     fun start() {
         check(datagramSocket == null) { "Локальный DNS-прокси уже запущен" }
+        AppLogger.i(TAG, "Запуск локального DNS-прокси на $bindHost:$bindPort (upstream через SOCKS5 $socksHost:$socksPort, DNS $upstreamDnsHost:$upstreamDnsPort)")
         val socket = try {
             DatagramSocket(null).apply {
                 reuseAddress = true
                 bind(InetSocketAddress(InetAddress.getByName(bindHost), bindPort))
             }
         } catch (e: Exception) {
+            AppLogger.e(TAG, "Не удалось запустить DNS-прокси: ${e.javaClass.simpleName}", e)
             throw LocalDnsProxyException("Не удалось запустить локальный DNS-прокси", e)
         }
         datagramSocket = socket
 
         val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
         proxyScope = scope
+        AppLogger.i(TAG, "Локальный DNS-прокси запущен (UDP -> DNS-over-TCP через SSH)")
         scope.launch {
             val buffer = ByteArray(UDP_RECEIVE_BUFFER_SIZE)
             while (isActive) {
@@ -148,6 +152,7 @@ class LocalDnsProxy(
 
     /** Останавливает приём UDP-пакетов и закрывает активные TCP-соединения. */
     fun stop() {
+        AppLogger.i(TAG, "Остановка локального DNS-прокси")
         val socket = datagramSocket
         datagramSocket = null
         val scope = proxyScope
@@ -232,5 +237,7 @@ class LocalDnsProxy(
 
         private fun isLoopbackHost(host: String): Boolean =
             host == "127.0.0.1" || host == "::1"
+
+        private const val TAG = "DnsProxy"
     }
 }

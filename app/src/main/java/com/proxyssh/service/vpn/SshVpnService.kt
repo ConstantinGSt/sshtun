@@ -22,6 +22,7 @@ import com.proxyssh.service.dns.LocalDnsProxy
 import com.proxyssh.service.network.AndroidNetworkMonitor
 import com.proxyssh.service.ssh.SshConnectionSupervisor
 import com.proxyssh.service.ssh.SshTunnelManager
+import com.proxyssh.util.AppLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -87,9 +88,11 @@ class SshVpnService : VpnService() {
             ACTION_CONNECT -> {
                 val profileId = intent.getLongExtra(EXTRA_PROFILE_ID, INVALID_PROFILE_ID)
                 if (profileId <= 0L) {
+                    AppLogger.e(TAG, "Получен ACTION_CONNECT без корректного profileId")
                     stopSelf()
                     return START_NOT_STICKY
                 }
+                AppLogger.i(TAG, "Получен ACTION_CONNECT (profileId=$profileId): запуск foreground VPN-сервиса")
                 // Foreground-требование Android: startForeground должен быть вызван сразу.
                 startForeground(
                     NOTIFICATION_ID,
@@ -97,9 +100,13 @@ class SshVpnService : VpnService() {
                 )
                 handleConnect(profileId)
             }
-            ACTION_DISCONNECT -> handleDisconnect()
+            ACTION_DISCONNECT -> {
+                AppLogger.i(TAG, "Получен ACTION_DISCONNECT")
+                handleDisconnect()
+            }
             else -> {
                 // Неизвестный/пустой intent: не оставляем висящий сервис.
+                AppLogger.w(TAG, "Получен неизвестный intent action, сервис будет остановлен")
                 handleDisconnect()
             }
         }
@@ -109,6 +116,7 @@ class SshVpnService : VpnService() {
 
     /** Система отозвала VPN (запущен другой VPN или пользователь отключил в настройках). */
     override fun onRevoke() {
+        AppLogger.w(TAG, "Система отозвала VPN-разрешение (onRevoke)")
         handleDisconnect()
         super.onRevoke()
     }
@@ -143,13 +151,16 @@ class SshVpnService : VpnService() {
                     connectInternal(profileId)
                 } catch (e: CancellationException) {
                     // Отмена (новый connect/disconnect): корректно освобождаем частичные ресурсы.
+                    AppLogger.w(TAG, "Подключение отменено, освобождаем ресурсы")
                     withContext(NonCancellable) {
                         releaseResourcesLocked()
                         updateConnectionStatus(ConnectionStatus.DISCONNECTED)
                     }
                     throw e
-                } catch (_: Exception) {
-                    // Не логируем детали (могут содержать адреса/секреты); просто останавливаемся.
+                } catch (e: Exception) {
+                    // Детали ошибки пишем в AppLogger (санитайзер маскирует секреты/IP).
+                    // В системный logcat секреты/адреса не выводим.
+                    AppLogger.e(TAG, "Ошибка подключения VPN: ${e.javaClass.simpleName}: ${e.message ?: "без сообщения"}", e)
                     withContext(NonCancellable) {
                         releaseResourcesLocked()
                         updateConnectionStatus(ConnectionStatus.DISCONNECTED)
@@ -166,34 +177,43 @@ class SshVpnService : VpnService() {
         disconnectJob?.cancel()
         disconnectJob = serviceScope.launch {
             lifecycleMutex.withLock {
+                AppLogger.i(TAG, "Отключение VPN: освобождение ресурсов")
                 releaseResourcesLocked()
                 updateConnectionStatus(ConnectionStatus.DISCONNECTED)
                 stopForegroundCompat()
+                AppLogger.i(TAG, "VPN остановлен")
             }
             stopSelf()
         }
     }
 
     private suspend fun connectInternal(profileId: Long) {
+        AppLogger.i(TAG, "Шаг 1/6: загрузка профиля и секрета из хранилища")
         // 1. Загружаем профиль и расшифрованный секрет из Room/Vault (операции уже на IO).
         val profile = repository.getProfile(profileId)
             ?: throw IllegalStateException("Профиль не найден")
         val rawSecret = repository.getSecret(profileId)
             ?: throw IllegalStateException("Секрет профиля не найден")
         val secret = ServerSecret.decode(rawSecret)
+        AppLogger.i(TAG, "Профиль и секрет загружены (authType=${profile.authType}, locked=${profile.isLocked})")
 
         // 2. Офлайн GeoIP: маршруты «весь мир, кроме RU и IR» (чтение assets на Dispatchers.IO).
+        AppLogger.i(TAG, "Шаг 2/6: загрузка GeoIP-маршрутов (исключение RU/IR)")
         val geoIpRouter = GeoIpRouter.load(applicationContext)
+        AppLogger.i(TAG, "GeoIP-маршруты готовы (ipv4=${geoIpRouter.allowedRoutes.ipv4Routes.size}, ipv6=${geoIpRouter.allowedRoutes.ipv6Routes.size})")
 
         // 3. Сначала поднимаем TUN (fail-closed): пока SSH не готов, трафик не утекает в обход.
+        AppLogger.i(TAG, "Шаг 3/6: создание TUN-интерфейса через VpnService.Builder")
         val vpnInterface = establishTunInterface(geoIpRouter)
             ?: throw IllegalStateException("Не удалось поднять TUN-интерфейс")
+        AppLogger.i(TAG, "TUN-интерфейс создан")
 
         // Владение fd передаём Go-движку через detachFd, чтобы Android не закрыл его сам.
         val tunFd = vpnInterface.detachFd()
         pendingTunFd = tunFd
 
         // 4. Локальный DNS-прокси (UDP 127.0.0.1:1053 -> DNS-over-TCP через SOCKS5 10808).
+        AppLogger.i(TAG, "Шаг 4/6: запуск локального DNS-прокси (127.0.0.1:1053 -> DNS-over-TCP)")
         val dnsProxy = LocalDnsProxy(
             bindHost = LocalDnsProxy.DEFAULT_BIND_HOST,
             bindPort = LocalDnsProxy.DEFAULT_BIND_PORT,
@@ -208,6 +228,7 @@ class SshVpnService : VpnService() {
         withContext(Dispatchers.IO) { dnsProxy.start() }
 
         // 5. tun2socks: TUN fd -> локальный SOCKS5 127.0.0.1:10808.
+        AppLogger.i(TAG, "Шаг 5/6: запуск tun2socks (TUN -> SOCKS5 127.0.0.1:10808)")
         val engine = Tun2SocksEngine(
             context = applicationContext,
             mtu = Tun2SocksEngine.DEFAULT_MTU,
@@ -219,8 +240,10 @@ class SshVpnService : VpnService() {
         withContext(Dispatchers.IO) { engine.start(tunFd) }
         // Движок успешно запущен и теперь владеет fd — вручную его не закрываем.
         pendingTunFd = -1
+        AppLogger.i(TAG, "tun2socks запущен")
 
         // 6. SSH-туннель + супервизор реконнекта (локальный SOCKS5 поднимается внутри).
+        AppLogger.i(TAG, "Шаг 6/6: запуск SSH-туннеля и супервизора реконнекта")
         val tunnel = SshTunnelManager(
             ioDispatcher = Dispatchers.IO,
             localSocksHost = SshTunnelManager.DEFAULT_SOCKS_HOST,
@@ -244,6 +267,7 @@ class SshVpnService : VpnService() {
                 updateConnectionStatus(status)
             }
         }
+        AppLogger.i(TAG, "Подключение завершено: VPN активен")
     }
 
     /**
@@ -251,6 +275,7 @@ class SshVpnService : VpnService() {
      * маршруты из GeoIP (без RU/IR), DNS 1.1.1.1, исключение своего процесса.
      */
     private fun establishTunInterface(router: GeoIpRouter): ParcelFileDescriptor? {
+        AppLogger.i(TAG, "Настройка VpnService.Builder: MTU=${Tun2SocksEngine.DEFAULT_MTU}, DNS=$DNS_SERVER, маршруты без RU/IR")
         val builder = Builder()
             .setSession(getString(R.string.app_name))
             .setMtu(Tun2SocksEngine.DEFAULT_MTU)
@@ -273,11 +298,20 @@ class SshVpnService : VpnService() {
         // а не заворачивались обратно в TUN (иначе петля и мгновенный обрыв).
         try {
             builder.addDisallowedApplication(packageName)
+            AppLogger.i(TAG, "Собственный пакет исключён из VPN (защита от петли)")
         } catch (_: PackageManager.NameNotFoundException) {
+            AppLogger.e(TAG, "Не удалось исключить пакет приложения из VPN")
             throw IllegalStateException("Не удалось исключить пакет приложения из VPN")
         }
 
-        return builder.establish()
+        val fd = builder.establish()
+        if (fd == null) {
+            // На Android это обычно означает отсутствие VPN-разрешения или конфликт с другим VPN.
+            AppLogger.e(TAG, "VpnService.Builder.establish() вернул null (нет разрешения или конфликт VPN)")
+        } else {
+            AppLogger.i(TAG, "VpnService.Builder.establish() успешно вернул TUN fd")
+        }
+        return fd
     }
 
     /** Освобождает все сетевые ресурсы; вызывается под lifecycleMutex. */
@@ -392,6 +426,7 @@ class SshVpnService : VpnService() {
     }
 
     companion object {
+        private const val TAG = "SshVpnService"
         const val ACTION_CONNECT = "com.proxyssh.action.CONNECT"
         const val ACTION_DISCONNECT = "com.proxyssh.action.DISCONNECT"
         const val EXTRA_PROFILE_ID = "com.proxyssh.extra.PROFILE_ID"

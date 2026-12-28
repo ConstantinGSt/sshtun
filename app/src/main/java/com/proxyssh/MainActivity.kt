@@ -19,6 +19,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModelProvider
 import com.proxyssh.domain.models.ConnectionStatus
 import com.proxyssh.service.vpn.SshVpnService
+import com.proxyssh.util.AppLogger
 import com.proxyssh.ui.screens.MainScreen
 import com.proxyssh.ui.screens.MainViewModel
 import com.proxyssh.ui.screens.SettingsScreen
@@ -46,7 +47,11 @@ class MainActivity : ComponentActivity() {
         val profileId = pendingProfileId
         pendingProfileId = null
         if (result.resultCode == Activity.RESULT_OK && profileId != null) {
+            AppLogger.i("MainActivity", "Пользователь разрешил VPN, запускаем сервис")
             startVpnService(profileId)
+        } else {
+            // Пользователь отказал или система вернула отказ — VPN не запустится.
+            AppLogger.w("MainActivity", "VPN-разрешение не получено (resultCode=${result.resultCode})")
         }
     }
 
@@ -110,16 +115,20 @@ class MainActivity : ComponentActivity() {
 
     private fun prepareAndConnect(profileId: Long) {
         // VpnService.prepare() возвращает Intent согласия либо null, если разрешение уже есть.
+        AppLogger.i("MainActivity", "Проверка VPN-разрешения через VpnService.prepare()")
         val consentIntent = VpnService.prepare(this)
         if (consentIntent != null) {
+            AppLogger.i("MainActivity", "Требуется согласие пользователя на VPN (системный диалог)")
             pendingProfileId = profileId
             vpnConsentLauncher.launch(consentIntent)
         } else {
+            AppLogger.i("MainActivity", "VPN-разрешение уже выдано, запускаем сервис")
             startVpnService(profileId)
         }
     }
 
     private fun startVpnService(profileId: Long) {
+        AppLogger.i("MainActivity", "Запуск SshVpnService (ACTION_CONNECT)")
         val intent = Intent(this, SshVpnService::class.java).apply {
             action = SshVpnService.ACTION_CONNECT
             putExtra(SshVpnService.EXTRA_PROFILE_ID, profileId)
@@ -129,6 +138,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun stopVpnService() {
+        AppLogger.i("MainActivity", "Остановка VPN: отправка ACTION_DISCONNECT в SshVpnService")
         val intent = Intent(this, SshVpnService::class.java).apply {
             action = SshVpnService.ACTION_DISCONNECT
         }
