@@ -7,6 +7,18 @@ lifecycleRuntimeKtx = "2.8.7"
 activityCompose = "1.9.3"
 composeBom = "2024.10.01"
 junit = "4.13.2"
+# KSP должен строго совпадать с версией Kotlin (2.0.21).
+ksp = "2.0.21-1.0.28"
+# Room: хранение профилей серверов локально.
+room = "2.6.1"
+# AndroidX Security Crypto: шифрованное хранилище секретов через Keystore.
+securityCrypto = "1.1.0"
+# Современный форк JSch с поддержкой Ed25519/ECDSA/RSA.
+jsch = "0.2.21"
+# tun2socks AAR (аналог hev-socks5-tunnel, доступный в Maven Central).
+tun2socks = "1.0.4"
+# Лёгкий ридер офлайн-базы GeoIP формата .mmdb.
+maxmindDb = "2.1.0"
 
 [libraries]
 # Базовые AndroidX-зависимости для минимального Compose-приложения.
@@ -20,9 +32,25 @@ androidx-ui-graphics = { group = "androidx.compose.ui", name = "ui-graphics" }
 androidx-ui-tooling = { group = "androidx.compose.ui", name = "ui-tooling" }
 androidx-ui-tooling-preview = { group = "androidx.compose.ui", name = "ui-tooling-preview" }
 androidx-material3 = { group = "androidx.compose.material3", name = "material3" }
+# Расширенный набор иконок Material (шестерёнка настроек и т.п.).
+androidx-material-icons-extended = { group = "androidx.compose.material", name = "material-icons-extended" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
+# Room: runtime и KTX для корутин, компилятор подключается через KSP.
+androidx-room-runtime = { group = "androidx.room", name = "room-runtime", version.ref = "room" }
+androidx-room-ktx = { group = "androidx.room", name = "room-ktx", version.ref = "room" }
+androidx-room-compiler = { group = "androidx.room", name = "room-compiler", version.ref = "room" }
+# Безопасное хранилище (EncryptedSharedPreferences / MasterKey).
+androidx-security-crypto = { group = "androidx.security", name = "security-crypto", version.ref = "securityCrypto" }
+# SSH-клиент JSch (mwiede fork).
+jsch = { group = "com.github.mwiede", name = "jsch", version.ref = "jsch" }
+# tun2socks (JNI-обёртка над TUN -> SOCKS5).
+tun2socks = { group = "com.ooimi.library", name = "tun2socks", version.ref = "tun2socks" }
+# Ридер GeoLite2-Country.mmdb.
+maxmind-db = { group = "com.maxmind.db", name = "maxmind-db", version.ref = "maxmindDb" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }
 kotlin-android = { id = "org.jetbrains.kotlin.android", version.ref = "kotlin" }
 kotlin-compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }
+# KSP-плагин для генерации кода Room.
+ksp = { id = "com.google.devtools.ksp", version.ref = "ksp" }

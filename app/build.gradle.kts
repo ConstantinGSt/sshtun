@@ -2,6 +2,8 @@ plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
+    // KSP генерирует реализации Room DAO/Database.
+    alias(libs.plugins.ksp)
 }
 
 android {
@@ -42,6 +44,13 @@ android {
     buildFeatures {
         compose = true
     }
+
+    packaging {
+        resources {
+            // jsch и jspecify содержат одинаковый служебный OSGI-манифест в multi-release JAR.
+            excludes += "META-INF/versions/9/OSGI-INF/MANIFEST.MF"
+        }
+    }
 }
 
 dependencies {
@@ -54,6 +63,23 @@ dependencies {
     implementation(libs.androidx.ui.graphics)
     implementation(libs.androidx.ui.tooling.preview)
     implementation(libs.androidx.material3)
+    // Расширенные Material-иконки (входит в Compose BOM).
+    implementation(libs.androidx.material.icons.extended)
+
+    // Room: БД профилей серверов + генерация кода через KSP.
+    implementation(libs.androidx.room.runtime)
+    implementation(libs.androidx.room.ktx)
+    ksp(libs.androidx.room.compiler)
+
+    // Шифрованное хранилище секретов (Android Keystore).
+    implementation(libs.androidx.security.crypto)
+
+    // SSH-клиент (Ed25519/ECDSA/RSA) и tun2socks (TUN -> SOCKS5).
+    implementation(libs.jsch)
+    implementation(libs.tun2socks)
+
+    // Офлайн GeoIP: чтение .mmdb (GeoLite2-Country / аналог).
+    implementation(libs.maxmind.db)
 
     debugImplementation(libs.androidx.ui.tooling)
 
