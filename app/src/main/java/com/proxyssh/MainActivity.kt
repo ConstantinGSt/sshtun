@@ -64,6 +64,8 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         // Включаем запись логов в Downloads как можно раньше (Task 9.2).
         AppLogger.init(applicationContext)
+        // Резервная установка crash handler (основная — в ProxySshApplication, Task 11.2).
+        AppLogger.installCrashHandler()
         AppLogger.i("MainActivity", "Activity создана, файловый лог инициализирован")
         viewModel = ViewModelProvider(
             this,

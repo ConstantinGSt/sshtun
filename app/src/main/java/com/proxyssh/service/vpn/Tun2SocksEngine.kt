@@ -47,29 +47,41 @@ internal class Tun2SocksEngine(
      * @throws IllegalStateException если движок уже запущен.
      */
     fun start(tunFd: Int) {
-        require(tunFd >= 0) { "Некорректный файловый дескриптор TUN" }
+        // fd=0 теоретически валиден, но в нашем случае это почти наверняка ошибка захвата TUN.
+        require(tunFd > 0) { "Некорректный файловый дескриптор TUN: $tunFd" }
         synchronized(lock) {
             check(!started) { "tun2socks уже запущен" }
             // Android-контекст нужен gomobile-рантайму (инициализация логирования/сетевых хуков).
             Seq.setContext(appContext)
 
+            val proxyUrl = "socks5://$socksHost:$socksPort"
+            val device = "fd://$tunFd"
             val key = Key().apply {
                 // MTU должен совпадать с MTU, заданным в VpnService.Builder.
                 setMTU(mtu.toLong())
                 // Единственный поддерживаемый локальный прокси — SOCKS5 поверх SSH-туннеля.
-                setProxy("socks5://$socksHost:$socksPort")
-                // Формат fd://<num> разбирает parseDevice() из xjasonlyu/tun2socks.
-                setDevice("fd://$tunFd")
+                setProxy(proxyUrl)
+                // Формат fd://<num> разбирает parseDevice() из xjasonlyu/tun2socks (gomobile binding).
+                setDevice(device)
                 // Уровень warning не логирует адреса/трафик пользователя (security).
                 setLogLevel(logLevel)
                 // Снижает число переполнений буфера приема на мобильных сетях.
                 setTCPModerateReceiveBuffer(true)
             }
 
-            // Сначала регистрируем конфигурацию, затем стартуем глобальный движок.
-            Engine.insert(key)
-            Engine.start()
-            started = true
+            try {
+                // Сначала регистрируем конфигурацию, затем стартуем глобальный движок.
+                Engine.insert(key)
+                Engine.start()
+                started = true
+            } catch (t: Throwable) {
+                // Не помечаем как started: владелец fd (SshVpnService) решит, как его закрыть.
+                // Ошибка пробрасывается наверх, чтобы сервис залогировал причину и сделал cleanup.
+                throw IllegalStateException(
+                    "Не удалось запустить tun2socks (device=$device, proxy=$proxyUrl, mtu=$mtu)",
+                    t
+                )
+            }
         }
     }
 

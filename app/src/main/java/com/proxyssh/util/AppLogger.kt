@@ -19,6 +19,7 @@ import java.util.Locale
 import java.util.TimeZone
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
  * Глобальный логгер приложения (Task 9.1).
@@ -76,6 +77,10 @@ object AppLogger {
     @Volatile
     private var fileSinkReady: Boolean = false
 
+    // Гарантируем однократную установку обработчика фатальных исключений.
+    @Volatile
+    private var crashHandlerInstalled: Boolean = false
+
     private val initLock = Any()
 
     /**
@@ -118,6 +123,49 @@ object AppLogger {
                 // Не роняем приложение из-за проблем с файловым логом: in-memory лог продолжит работать.
                 android.util.Log.w("AppLogger", "Не удалось инициализировать файловый лог в Downloads", t)
             }
+        }
+    }
+
+    /**
+     * Устанавливает process-wide обработчик необработанных исключений (Task 11.2).
+     *
+     * Зачем: любой фатальный краш (в т.ч. JNI/UnsatisfiedLinkError в tun2socks, NPE в сервисе)
+     * должен попасть в AppLogger и в файл Downloads/ProxySSH_log.txt до завершения процесса.
+     * Альтернатива: try/catch в отдельных местах — не ловит крэши в фоновых потоках/нативных
+     * колбэках и оставляет "пустой" лог.
+     */
+    fun installCrashHandler() {
+        if (crashHandlerInstalled) return
+        synchronized(initLock) {
+            if (crashHandlerInstalled) return
+            val previous = Thread.getDefaultUncaughtExceptionHandler()
+            Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+                try {
+                    // Логируем в память + ставим запись в файловую очередь.
+                    e("FATAL", "Uncaught exception in thread=${thread.name}", throwable)
+                    // Блокирующая очистка очереди: даём файлу реально дописаться до kill процесса.
+                    flushFileExecutorBlocking()
+                } catch (_: Throwable) {
+                    // Обработчик падения не должен сам падать.
+                } finally {
+                    // Сохраняем стандартное поведение системы/предыдущего обработчика.
+                    previous?.uncaughtException(thread, throwable)
+                }
+            }
+            crashHandlerInstalled = true
+        }
+    }
+
+    /**
+     * Best-effort ожидание записи всех уже поставленных лог-строк в файл.
+     * Используется только при фатальном краше, чтобы не потерять последнюю ошибку.
+     */
+    private fun flushFileExecutorBlocking() {
+        try {
+            // no-op задача выполняется после всех предыдущих write-задач (single-thread executor).
+            fileExecutor.submit { }.get(2, TimeUnit.SECONDS)
+        } catch (_: Throwable) {
+            // Если не успели — это best-effort; in-memory лог уже обновлён.
         }
     }
 

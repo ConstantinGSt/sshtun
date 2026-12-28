@@ -10,7 +10,9 @@
     <!-- Показ уведомления сервиса на Android 13+. -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
+    <!-- Application-класс регистрирует crash handler (Task 11.2) до старта Activity/Service. -->
     <application
+        android:name=".ProxySshApplication"
         android:allowBackup="false"
         android:label="@string/app_name"
         android:supportsRtl="true"
