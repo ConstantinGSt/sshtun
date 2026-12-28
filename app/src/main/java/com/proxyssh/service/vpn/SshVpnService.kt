@@ -1,0 +1,417 @@
+package com.proxyssh.service.vpn
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.VpnService
+import android.os.ParcelFileDescriptor
+import androidx.core.app.NotificationCompat
+import com.proxyssh.MainActivity
+import com.proxyssh.R
+import com.proxyssh.data.crypto.AndroidKeystoreSecretVaultManager
+import com.proxyssh.data.db.ProxySshDatabase
+import com.proxyssh.data.geoip.GeoIpRouter
+import com.proxyssh.data.repository.RoomServerRepository
+import com.proxyssh.domain.models.ConnectionStatus
+import com.proxyssh.domain.models.ServerSecret
+import com.proxyssh.domain.repository.ServerRepository
+import com.proxyssh.service.dns.LocalDnsProxy
+import com.proxyssh.service.network.AndroidNetworkMonitor
+import com.proxyssh.service.ssh.SshConnectionSupervisor
+import com.proxyssh.service.ssh.SshTunnelManager
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+
+/**
+ * Фоновый VPN-сервис (Task 5.3).
+ *
+ * Связывает все сетевые компоненты:
+ * - [SshTunnelManager] + [SshConnectionSupervisor] поднимают SSH и локальный SOCKS5 (127.0.0.1:10808)
+ *   с автопереподключением и Kill-Switch (TUN не опускается при реконнекте);
+ * - [LocalDnsProxy] слушает UDP 127.0.0.1:1053 и шлёт DNS-over-TCP через SOCKS5/SSH;
+ * - [Tun2SocksEngine] перенаправляет пакеты из TUN-дескриптора в локальный SOCKS5;
+ * - [VpnService.Builder] задаёт маршруты «весь мир, кроме RU/IR» из [GeoIpRouter],
+ *   DNS 1.1.1.1 и исключает собственный процесс из TUN (защита от петли SSH).
+ *
+ * Сервис работает в режиме ForegroundService с постоянным уведомлением и кнопкой «Отключить».
+ */
+class SshVpnService : VpnService() {
+
+    // Scope сервиса: оркестрация на главном потоке, сетевые операции уходят на Dispatchers.IO
+    // внутри соответствующих компонентов.
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    // Сериализует захват/освобождение сетевых ресурсов (TUN, tun2socks, DNS, SSH).
+    private val lifecycleMutex = Mutex()
+
+    private val repository: ServerRepository by lazy {
+        val appContext = applicationContext
+        val dao = ProxySshDatabase.getInstance(appContext).serverProfileDao()
+        val vault = AndroidKeystoreSecretVaultManager(appContext)
+        RoomServerRepository(dao, vault)
+    }
+
+    private var connectJob: Job? = null
+    private var disconnectJob: Job? = null
+    private var statusCollectJob: Job? = null
+    private var supervisor: SshConnectionSupervisor? = null
+    private var localDnsProxy: LocalDnsProxy? = null
+    private var tun2SocksEngine: Tun2SocksEngine? = null
+
+    // fd, ещё не переданный движку: нужно закрыть вручную при ошибке запуска tun2socks.
+    private var pendingTunFd: Int = -1
+
+    override fun onCreate() {
+        super.onCreate()
+        createNotificationChannel()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_CONNECT -> {
+                val profileId = intent.getLongExtra(EXTRA_PROFILE_ID, INVALID_PROFILE_ID)
+                if (profileId <= 0L) {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                // Foreground-требование Android: startForeground должен быть вызван сразу.
+                startForeground(
+                    NOTIFICATION_ID,
+                    buildNotification(ConnectionStatus.CONNECTING)
+                )
+                handleConnect(profileId)
+            }
+            ACTION_DISCONNECT -> handleDisconnect()
+            else -> {
+                // Неизвестный/пустой intent: не оставляем висящий сервис.
+                handleDisconnect()
+            }
+        }
+        // Не перезапускаем сервис системой без явного согласия пользователя и секретов.
+        return START_NOT_STICKY
+    }
+
+    /** Система отозвала VPN (запущен другой VPN или пользователь отключил в настройках). */
+    override fun onRevoke() {
+        handleDisconnect()
+        super.onRevoke()
+    }
+
+    override fun onDestroy() {
+        // Гарантированно освобождаем TUN/fd/сокеты при уничтожении сервиса.
+        connectJob?.cancel()
+        disconnectJob?.cancel()
+        statusCollectJob?.cancel()
+        runCatching { tun2SocksEngine?.stop() }
+        tun2SocksEngine = null
+        closePendingTunFd()
+        runCatching { localDnsProxy?.stop() }
+        localDnsProxy = null
+        runCatching { supervisor?.close() }
+        supervisor = null
+        serviceScope.cancel()
+        _connectionStatus.value = ConnectionStatus.DISCONNECTED
+        super.onDestroy()
+    }
+
+    private fun handleConnect(profileId: Long) {
+        // Новое подключение отменяет предыдущее отключение и старую попытку connect.
+        disconnectJob?.cancel()
+        connectJob?.cancel()
+        connectJob = serviceScope.launch {
+            lifecycleMutex.withLock {
+                // Пересоздаём ресурсы с нуля: старый туннель мог остаться от прошлой сессии.
+                releaseResourcesLocked()
+                updateConnectionStatus(ConnectionStatus.CONNECTING)
+                try {
+                    connectInternal(profileId)
+                } catch (e: CancellationException) {
+                    // Отмена (новый connect/disconnect): корректно освобождаем частичные ресурсы.
+                    withContext(NonCancellable) {
+                        releaseResourcesLocked()
+                        updateConnectionStatus(ConnectionStatus.DISCONNECTED)
+                    }
+                    throw e
+                } catch (_: Exception) {
+                    // Не логируем детали (могут содержать адреса/секреты); просто останавливаемся.
+                    withContext(NonCancellable) {
+                        releaseResourcesLocked()
+                        updateConnectionStatus(ConnectionStatus.DISCONNECTED)
+                        stopForegroundCompat()
+                    }
+                    stopSelf()
+                }
+            }
+        }
+    }
+
+    private fun handleDisconnect() {
+        connectJob?.cancel()
+        disconnectJob?.cancel()
+        disconnectJob = serviceScope.launch {
+            lifecycleMutex.withLock {
+                releaseResourcesLocked()
+                updateConnectionStatus(ConnectionStatus.DISCONNECTED)
+                stopForegroundCompat()
+            }
+            stopSelf()
+        }
+    }
+
+    private suspend fun connectInternal(profileId: Long) {
+        // 1. Загружаем профиль и расшифрованный секрет из Room/Vault (операции уже на IO).
+        val profile = repository.getProfile(profileId)
+            ?: throw IllegalStateException("Профиль не найден")
+        val rawSecret = repository.getSecret(profileId)
+            ?: throw IllegalStateException("Секрет профиля не найден")
+        val secret = ServerSecret.decode(rawSecret)
+
+        // 2. Офлайн GeoIP: маршруты «весь мир, кроме RU и IR» (чтение assets на Dispatchers.IO).
+        val geoIpRouter = GeoIpRouter.load(applicationContext)
+
+        // 3. Сначала поднимаем TUN (fail-closed): пока SSH не готов, трафик не утекает в обход.
+        val vpnInterface = establishTunInterface(geoIpRouter)
+            ?: throw IllegalStateException("Не удалось поднять TUN-интерфейс")
+
+        // Владение fd передаём Go-движку через detachFd, чтобы Android не закрыл его сам.
+        val tunFd = vpnInterface.detachFd()
+        pendingTunFd = tunFd
+
+        // 4. Локальный DNS-прокси (UDP 127.0.0.1:1053 -> DNS-over-TCP через SOCKS5 10808).
+        val dnsProxy = LocalDnsProxy(
+            bindHost = LocalDnsProxy.DEFAULT_BIND_HOST,
+            bindPort = LocalDnsProxy.DEFAULT_BIND_PORT,
+            socksHost = LocalDnsProxy.DEFAULT_SOCKS_HOST,
+            socksPort = LocalDnsProxy.DEFAULT_SOCKS_PORT,
+            upstreamDnsHost = DNS_SERVER,
+            upstreamDnsPort = LocalDnsProxy.DEFAULT_UPSTREAM_DNS_PORT,
+            ioDispatcher = Dispatchers.IO
+        )
+        // Поле присваиваем до старта, чтобы отмена корутины всё равно остановила прокси.
+        localDnsProxy = dnsProxy
+        withContext(Dispatchers.IO) { dnsProxy.start() }
+
+        // 5. tun2socks: TUN fd -> локальный SOCKS5 127.0.0.1:10808.
+        val engine = Tun2SocksEngine(
+            context = applicationContext,
+            mtu = Tun2SocksEngine.DEFAULT_MTU,
+            socksHost = SshTunnelManager.DEFAULT_SOCKS_HOST,
+            socksPort = SshTunnelManager.DEFAULT_SOCKS_PORT
+        )
+        // Аналогично: при отмене cleanup увидит движок и вызовет stop().
+        tun2SocksEngine = engine
+        withContext(Dispatchers.IO) { engine.start(tunFd) }
+        // Движок успешно запущен и теперь владеет fd — вручную его не закрываем.
+        pendingTunFd = -1
+
+        // 6. SSH-туннель + супервизор реконнекта (локальный SOCKS5 поднимается внутри).
+        val tunnel = SshTunnelManager(
+            ioDispatcher = Dispatchers.IO,
+            localSocksHost = SshTunnelManager.DEFAULT_SOCKS_HOST,
+            localSocksPort = SshTunnelManager.DEFAULT_SOCKS_PORT,
+            serverRepository = repository
+        )
+        val connectionSupervisor = SshConnectionSupervisor(
+            tunnel = tunnel,
+            networkMonitor = AndroidNetworkMonitor(applicationContext),
+            ioDispatcher = Dispatchers.IO
+        )
+        supervisor = connectionSupervisor
+
+        // Первичное подключение: ошибка пробрасывается и приводит к остановке сервиса.
+        connectionSupervisor.connect(profile, secret)
+
+        // Зеркалируем статус супервизора (CONNECTED/RECONNECTING/DISCONNECTED) в UI и уведомление.
+        updateConnectionStatus(connectionSupervisor.connectionStatus.value)
+        statusCollectJob = serviceScope.launch {
+            connectionSupervisor.connectionStatus.collect { status ->
+                updateConnectionStatus(status)
+            }
+        }
+    }
+
+    /**
+     * Формирует VpnService.Builder по требованиям AGENTS.md:
+     * маршруты из GeoIP (без RU/IR), DNS 1.1.1.1, исключение своего процесса.
+     */
+    private fun establishTunInterface(router: GeoIpRouter): ParcelFileDescriptor? {
+        val builder = Builder()
+            .setSession(getString(R.string.app_name))
+            .setMtu(Tun2SocksEngine.DEFAULT_MTU)
+            // Виртуальные адреса внутри TUN (пакетов от них ждёт tun2socks).
+            .addAddress(VPN_ADDRESS_V4, VPN_ADDRESS_V4_PREFIX)
+            .addAddress(VPN_ADDRESS_V6, VPN_ADDRESS_V6_PREFIX)
+            // Публичный DNS: запросы уходят в TUN, а не провайдеру.
+            .addDnsServer(DNS_SERVER)
+
+        val routes = router.allowedRoutes
+        // Исключённые RU/IR уже вычтены из 0.0.0.0/0 и ::/0 в GeoIpRouter.
+        routes.ipv4Routes.forEach { prefix ->
+            builder.addRoute(prefix.addressString, prefix.prefixLength)
+        }
+        routes.ipv6Routes.forEach { prefix ->
+            builder.addRoute(prefix.addressString, prefix.prefixLength)
+        }
+
+        // Критично (security): исключаем свой процесс, чтобы SSH и tun2socks шли напрямую,
+        // а не заворачивались обратно в TUN (иначе петля и мгновенный обрыв).
+        try {
+            builder.addDisallowedApplication(packageName)
+        } catch (_: PackageManager.NameNotFoundException) {
+            throw IllegalStateException("Не удалось исключить пакет приложения из VPN")
+        }
+
+        return builder.establish()
+    }
+
+    /** Освобождает все сетевые ресурсы; вызывается под lifecycleMutex. */
+    private suspend fun releaseResourcesLocked() {
+        statusCollectJob?.cancel()
+        statusCollectJob = null
+
+        // Сначала останавливаем tun2socks, чтобы он перестал читать TUN.
+        val engine = tun2SocksEngine
+        tun2SocksEngine = null
+        if (engine != null) {
+            // Если движок успел стартовать, он сам владеет и закрывает fd — не закрываем дважды.
+            val engineStarted = engine.isStarted
+            runCatching { engine.stop() }
+            if (engineStarted) pendingTunFd = -1
+        }
+        closePendingTunFd()
+
+        val dnsProxy = localDnsProxy
+        localDnsProxy = null
+        if (dnsProxy != null) {
+            runCatching { dnsProxy.stop() }
+        }
+
+        val existingSupervisor = supervisor
+        supervisor = null
+        if (existingSupervisor != null) {
+            withContext(NonCancellable) {
+                runCatching { existingSupervisor.shutdown() }
+            }
+        }
+    }
+
+    private fun closePendingTunFd() {
+        val fd = pendingTunFd
+        pendingTunFd = -1
+        if (fd >= 0) {
+            runCatching { ParcelFileDescriptor.adoptFd(fd).close() }
+        }
+    }
+
+    private fun updateConnectionStatus(status: ConnectionStatus) {
+        _connectionStatus.value = status
+        // notify() может быть недоступен без POST_NOTIFICATIONS на Android 13+.
+        runCatching {
+            val manager = getSystemService(NotificationManager::class.java)
+            manager?.notify(NOTIFICATION_ID, buildNotification(status))
+        }
+    }
+
+    private fun createNotificationChannel() {
+        val manager = getSystemService(NotificationManager::class.java) ?: return
+        if (manager.getNotificationChannel(NOTIFICATION_CHANNEL_ID) != null) return
+        val channel = NotificationChannel(
+            NOTIFICATION_CHANNEL_ID,
+            getString(R.string.vpn_notification_channel),
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            description = getString(R.string.vpn_notification_channel_description)
+            setShowBadge(false)
+        }
+        manager.createNotificationChannel(channel)
+    }
+
+    private fun buildNotification(status: ConnectionStatus): Notification {
+        val disconnectIntent = Intent(this, SshVpnService::class.java).apply {
+            action = ACTION_DISCONNECT
+        }
+        val disconnectPendingIntent = PendingIntent.getService(
+            this,
+            DISCONNECT_REQUEST_CODE,
+            disconnectIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val contentIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val contentPendingIntent = PendingIntent.getActivity(
+            this,
+            CONTENT_REQUEST_CODE,
+            contentIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        return NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_vpn_notification)
+            .setContentTitle(getString(R.string.vpn_notification_title))
+            .setContentText(getString(status.labelRes()))
+            .setContentIntent(contentPendingIntent)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .addAction(
+                R.drawable.ic_vpn_notification,
+                getString(R.string.vpn_notification_disconnect),
+                disconnectPendingIntent
+            )
+            .build()
+    }
+
+    private fun stopForegroundCompat() {
+        stopForeground(STOP_FOREGROUND_REMOVE)
+    }
+
+    private fun ConnectionStatus.labelRes(): Int = when (this) {
+        ConnectionStatus.DISCONNECTED -> R.string.status_disconnected
+        ConnectionStatus.CONNECTING -> R.string.status_connecting
+        ConnectionStatus.CONNECTED -> R.string.status_connected
+        ConnectionStatus.RECONNECTING -> R.string.status_reconnecting
+    }
+
+    companion object {
+        const val ACTION_CONNECT = "com.proxyssh.action.CONNECT"
+        const val ACTION_DISCONNECT = "com.proxyssh.action.DISCONNECT"
+        const val EXTRA_PROFILE_ID = "com.proxyssh.extra.PROFILE_ID"
+
+        private const val INVALID_PROFILE_ID = -1L
+        private const val NOTIFICATION_CHANNEL_ID = "proxyssh_vpn"
+        private const val NOTIFICATION_ID = 1001
+        private const val DISCONNECT_REQUEST_CODE = 1002
+        private const val CONTENT_REQUEST_CODE = 1003
+
+        // Публичный DNS (запросы заворачиваются в TUN/tun2socks).
+        private const val DNS_SERVER = "1.1.1.1"
+        // Внутренние адреса VPN-интерфейса.
+        private const val VPN_ADDRESS_V4 = "10.0.0.2"
+        private const val VPN_ADDRESS_V4_PREFIX = 32
+        private const val VPN_ADDRESS_V6 = "fd00::2"
+        private const val VPN_ADDRESS_V6_PREFIX = 128
+
+        // Единый наблюдаемый статус для UI (MainViewModel).
+        private val _connectionStatus = MutableStateFlow(ConnectionStatus.DISCONNECTED)
+        val connectionStatus: StateFlow<ConnectionStatus> = _connectionStatus.asStateFlow()
+    }
+}

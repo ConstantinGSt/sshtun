@@ -10,7 +10,9 @@ import com.proxyssh.data.repository.RoomServerRepository
 import com.proxyssh.domain.models.ConnectionStatus
 import com.proxyssh.domain.models.ServerProfile
 import com.proxyssh.domain.repository.ServerRepository
+import com.proxyssh.service.vpn.SshVpnService
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -75,24 +77,18 @@ class MainViewModel(
         initialValue = MainUiState()
     )
 
+    init {
+        // UI отражает реальный статус SshVpnService (CONNECTING/CONNECTED/RECONNECTING/DISCONNECTED).
+        viewModelScope.launch {
+            SshVpnService.connectionStatus.collect { status ->
+                setConnectionStatus(status)
+            }
+        }
+    }
+
     /** Выбирает профиль из выпадающего списка; смена сервера на активном туннеле не выполняется. */
     fun onProfileSelected(profile: ServerProfile) {
         selectedProfileId.value = profile.id
-    }
-
-    /**
-     * Переключает кнопку «Подключить/Отключить».
-     * До интеграции сетевого сервиса (Фазы 4–5) переключает только UI-индикацию,
-     * чтобы экран можно было визуально проверить.
-     */
-    fun onToggleConnection() {
-        if (selectedProfileId.value == null && uiState.value.selectedProfile == null) return
-        when (connectionStatus.value) {
-            ConnectionStatus.DISCONNECTED -> setConnectionStatus(ConnectionStatus.CONNECTED)
-            ConnectionStatus.CONNECTED,
-            ConnectionStatus.CONNECTING,
-            ConnectionStatus.RECONNECTING -> setConnectionStatus(ConnectionStatus.DISCONNECTED)
-        }
     }
 
     /**
