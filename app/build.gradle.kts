@@ -1,9 +1,24 @@
+import java.util.Properties
+import java.io.FileInputStream
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
     // KSP генерирует реализации Room DAO/Database.
     alias(libs.plugins.ksp)
+}
+
+// Читаем параметры подписи из gitignored-файла keystore.properties.
+// Почему так: секреты (пароли/путь к .jks) не попадают в git и не хардкодятся в коде.
+// Альтернатива: брать значения только из переменных окружения (CI-стиль), но тогда
+// локальная сборка в Docker потребует ручной прокидки -e флагов; properties-файл проще.
+val keystorePropertiesFile: File = rootProject.file("keystore.properties")
+val keystoreProperties = Properties().apply {
+    if (keystorePropertiesFile.exists()) {
+        // Загружаем локальные секреты подписи; сам файл исключён через .gitignore.
+        load(FileInputStream(keystorePropertiesFile))
+    }
 }
 
 android {
@@ -26,6 +41,30 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    // Конфигурация подписи релизного APK.
+    // ВАЖНО (безопасность): release.jks и keystore.properties находятся в .gitignore.
+    // Утечка ключа/паролей позволит злоумышленнику подписывать поддельные обновления.
+    signingConfigs {
+        create("release") {
+            if (keystorePropertiesFile.exists()) {
+                // storeFile указывается относительно корня проекта (файл тоже gitignored).
+                storeFile = rootProject.file(keystoreProperties["storeFile"] as String)
+                storePassword = keystoreProperties["storePassword"] as String
+                keyAlias = keystoreProperties["keyAlias"] as String
+                keyPassword = keystoreProperties["keyPassword"] as String
+            }
+            // v1 (JAR signing) — совместимость со старыми Android/установщиками.
+            // v2 (APK Signature Scheme v2) — криптографическая защита всего APK, требование задачи.
+            // Оба включены явно: v2 даёт целостность, v1 — обратную совместимость.
+            // Примечание: AGP 8+ по умолчанию может отключать v1 при minSdk>=24, поэтому задаём явно.
+            enableV1Signing = true
+            enableV2Signing = true
+            // v3/v4 не требуются задачей; оставляем по умолчанию (выключены).
+            enableV3Signing = false
+            enableV4Signing = false
+        }
+    }
+
     buildTypes {
         release {
             // R8 отключён на этапе инициализации; включим при подготовке релиза.
@@ -34,6 +73,11 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            // Подписываем release только при наличии локального keystore.properties.
+            // Это позволяет не ломать debug/CI-сборки без секретов, но в нашей задаче файл есть.
+            if (keystorePropertiesFile.exists()) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
 
