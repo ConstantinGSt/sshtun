@@ -8,13 +8,16 @@ plugins {
 
 android {
     namespace = "com.proxyssh"
-    compileSdk = 35
+    // Task 7.1: понижаем compileSdk с 35 до 34, чтобы манифест (Android 15)
+    // был совместим с установщиком Android 13 (Hotwav Cyber 13 Pro / Unisoc T606).
+    compileSdk = 34
 
     defaultConfig {
         applicationId = "com.proxyssh"
         // MinSDK 26: требуется для VpnService-сценариев и современных API.
         minSdk = 26
-        targetSdk = 35
+        // Task 7.1: targetSdk тоже снижаем до 34 (совместимость с Android 13).
+        targetSdk = 34
         versionCode = 1
         versionName = "0.1.0"
 
