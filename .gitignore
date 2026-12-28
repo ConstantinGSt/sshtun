@@ -1,0 +1,39 @@
+# Локальные пути к SDK (зависят от машины разработчика).
+local.properties
+
+# Кэши и результаты сборки Gradle/Android.
+.gradle/
+build/
+**/build/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Среда разработки (IDE).
+.idea/
+*.iml
+*.ipr
+*.iws
+
+# Ключи подписи и секреты — НИКОГДА не коммитить в публичный репозиторий.
+*.jks
+*.keystore
+*.p12
+*.pfx
+keystore.properties
+signing.properties
+.env
+.env.*
+
+# Собранные артефакты.
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+
+# Логи и временные файлы.
+*.log
+last_run.log
+.DS_Store
+Thumbs.db

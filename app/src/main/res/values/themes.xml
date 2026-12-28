@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Базовая тема без ActionBar; детальная Material3-тема будет в UI-модуле. -->
+    <style name="Theme.ProxySsh" parent="android:Theme.Material.NoActionBar" />
+</resources>
