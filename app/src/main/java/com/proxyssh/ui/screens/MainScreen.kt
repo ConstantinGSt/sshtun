@@ -1,5 +1,7 @@
 package com.proxyssh.ui.screens
 
+import android.widget.Toast
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -10,7 +12,11 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.PowerSettingsNew
@@ -33,6 +39,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -40,17 +48,23 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.proxyssh.R
 import com.proxyssh.domain.models.AuthType
 import com.proxyssh.domain.models.ConnectionStatus
 import com.proxyssh.domain.models.ServerProfile
 import com.proxyssh.ui.theme.ProxySshTheme
+import com.proxyssh.util.AppLogger
 import java.util.Locale
 
 /**
@@ -67,6 +81,10 @@ fun MainScreen(
     onClearLog: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    // Подписываемся на in-memory буфер логов AppLogger (Task 9.1/9.3).
+    // Логи собираются из SSH/VPN/DNS потоков и уже проходят санитайзинг секретов.
+    val logLines by AppLogger.lines.collectAsState()
+
     Scaffold(
         modifier = modifier.fillMaxSize(),
         topBar = {
@@ -81,24 +99,36 @@ fun MainScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .padding(horizontal = 24.dp, vertical = 16.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.SpaceEvenly
+                .padding(horizontal = 24.dp, vertical = 12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
         ) {
+            Spacer(modifier = Modifier.height(8.dp))
             ConnectionButton(
                 status = state.connectionStatus,
                 enabled = state.selectedProfile != null || state.connectionStatus != ConnectionStatus.DISCONNECTED,
                 onClick = onToggleConnection
             )
+            Spacer(modifier = Modifier.height(12.dp))
+
+            // Task 9.3: компактное окно логов прямо под кнопкой Подключить/Отключить.
+            // Показывает этапы подключения и причину ошибок в реальном времени.
+            LogPanel(
+                lines = logLines,
+                onCopyLog = { /* копирование выполняется внутри LogPanel через ClipboardManager */ },
+                onClearLog = onClearLog,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+            )
+
+            Spacer(modifier = Modifier.height(12.dp))
             StatusHeader(
                 status = state.connectionStatus,
                 elapsedSeconds = state.elapsedSeconds
             )
+            Spacer(modifier = Modifier.height(12.dp))
             InfoCard(state = state)
-            // Кнопка очистки лога (Task 9.2): очищает in-memory буфер и файл в Downloads.
-            TextButton(onClick = onClearLog) {
-                Text(text = stringResource(R.string.main_clear_log))
-            }
+            Spacer(modifier = Modifier.height(8.dp))
         }
     }
 }
@@ -292,6 +322,112 @@ private fun InfoRow(label: String, value: String) {
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(start = 16.dp)
         )
+    }
+}
+
+/**
+ * Компактная панель логов подключения (Task 9.3).
+ *
+ * - Прокручиваемый список строк с моноширинным шрифтом (удобно читать стектрейсы/этапы).
+ * - Автопрокрутка вниз при появлении новых строк, чтобы видеть актуальный этап/ошибку.
+ * - Кнопки «Скопировать лог» и «Очистить лог» для диагностики и передачи отчёта.
+ *
+ * Почему LazyColumn + rememberLazyListState:
+ * - эффективно рендерит до MAX_LINES строк без ручного ScrollState;
+ * - автопрокрутка реализуется простым animateScrollToItem при изменении размера списка.
+ * Альтернатива: Text + verticalScroll, но она хуже масштабируется и сложнее с автоскроллом.
+ */
+@Composable
+private fun LogPanel(
+    lines: List<String>,
+    onCopyLog: () -> Unit,
+    onClearLog: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val clipboardManager = LocalClipboardManager.current
+    val context = LocalContext.current
+    val listState = rememberLazyListState()
+    val copiedMessage = stringResource(R.string.main_log_copied)
+
+    // Автопрокрутка вниз при добавлении новых строк лога.
+    LaunchedEffect(lines.size) {
+        if (lines.isNotEmpty()) {
+            // Скроллим к последнему элементу; animateScrollToItem даёт плавность без рывков.
+            listState.animateScrollToItem(lines.lastIndex)
+        }
+    }
+
+    Card(
+        modifier = modifier,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+        shape = RoundedCornerShape(12.dp)
+    ) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 0.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = stringResource(R.string.main_log_title),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f)
+                )
+                TextButton(onClick = {
+                    // Копируем полный снимок из AppLogger (уже санитайзенный).
+                    val text = AppLogger.snapshotText()
+                    clipboardManager.setText(AnnotatedString(text))
+                    // Короткое подтверждение, чтобы пользователь понимал, что копирование сработало.
+                    Toast.makeText(context, copiedMessage, Toast.LENGTH_SHORT).show()
+                    onCopyLog()
+                }) {
+                    Text(text = stringResource(R.string.main_copy_log))
+                }
+                TextButton(onClick = onClearLog) {
+                    Text(text = stringResource(R.string.main_clear_log))
+                }
+            }
+
+            if (lines.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    contentAlignment = Alignment.TopStart
+                ) {
+                    Text(
+                        text = stringResource(R.string.main_log_empty),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            } else {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .background(MaterialTheme.colorScheme.surface)
+                        .padding(horizontal = 8.dp, vertical = 6.dp)
+                ) {
+                    itemsIndexed(lines) { _, line ->
+                        Text(
+                            text = line,
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                                lineHeight = 14.sp
+                            ),
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.padding(vertical = 1.dp)
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 

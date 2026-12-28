@@ -68,4 +68,9 @@
     <!-- Логи (Task 9.2). -->
     <string name="main_clear_log">Очистить лог</string>
     <string name="main_log_cleared">Лог очищен</string>
+    <!-- Окно логов на главном экране (Task 9.3). -->
+    <string name="main_copy_log">Скопировать лог</string>
+    <string name="main_log_title">Логи подключения</string>
+    <string name="main_log_empty">Логов пока нет</string>
+    <string name="main_log_copied">Лог скопирован</string>
 </resources>
