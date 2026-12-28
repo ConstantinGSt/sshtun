@@ -1,6 +1,7 @@
 package com.proxyssh.data.geoip
 
 import java.math.BigInteger
+import java.net.InetAddress
 
 /**
  * Неизменяемый нормализованный IP-префикс CIDR (IPv4 или IPv6).
@@ -27,6 +28,9 @@ class IpPrefix private constructor(
 
     /** Копия байтов сети: защищает внутренний массив от изменений извне. */
     internal fun rawAddressBytes(): ByteArray = address.copyOf()
+
+    /** InetAddress для API VpnService.Builder.excludeRoute(android.net.IpPrefix) на API 33+. */
+    fun toInetAddress(): InetAddress = InetAddress.getByAddress(address)
 
     /** Беззнаковое целое для интервальных вычислений маршрутов. */
     internal fun addressAsBigInteger(): BigInteger = BigInteger(1, address)

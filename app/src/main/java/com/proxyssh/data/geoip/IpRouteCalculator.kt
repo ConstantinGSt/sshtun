@@ -15,6 +15,44 @@ internal data class IpInterval(
 internal object IpRouteCalculator {
 
     /**
+     * Ограничивает максимальную специфичность префиксов (максимальную длину).
+     * Префиксы более специфичные, чем [maxPrefixLength] (например /24 при лимите /16),
+     * округляются "наружу" до содержащего их префикса [maxPrefixLength].
+     *
+     * Это безопасно для исключений: мы исключаем чуть больше адресов, чем исходный список,
+     * но никогда не пропускаем исключаемый адрес. Для RU/IR это означает, что небольшой
+     * соседний диапазон может пойти в обход туннеля — приемлемый компромисс, чтобы уложиться
+     * в лимит Android Binder (1 МБ) на размер Parcel у VpnService.Builder.
+     */
+    fun coarsenPrefixes(prefixes: List<IpPrefix>, maxPrefixLength: Int): List<IpPrefix> {
+        if (prefixes.isEmpty()) return emptyList()
+        require(maxPrefixLength >= 0) { "maxPrefixLength не может быть отрицательным" }
+
+        val coarsened = ArrayList<IpPrefix>(prefixes.size)
+        for (prefix in prefixes) {
+            val targetLength = minOf(prefix.prefixLength, maxPrefixLength)
+            // IpPrefix.of() нормализует адрес (обнуляет хостовые биты) — получаем канонический блок.
+            coarsened.add(IpPrefix.of(prefix.rawAddressBytes(), targetLength))
+        }
+        // После укрупнения возможны дубликаты и вложенные префиксы — объединяем через интервалы.
+        return mergeToCanonicalCidrs(prefixes.first().bitCount, coarsened)
+    }
+
+    /**
+     * Объединяет произвольный набор префиксов в минимальный канонический набор CIDR
+     * (без пересечений, соседних блоков и дубликатов).
+     */
+    fun mergeToCanonicalCidrs(bitCount: Int, prefixes: List<IpPrefix>): List<IpPrefix> {
+        val merged = mergeIntervals(bitCount, prefixes)
+        if (merged.isEmpty()) return emptyList()
+        val result = ArrayList<IpPrefix>(merged.size)
+        for (interval in merged) {
+            result += intervalToCidrs(interval.start, interval.endInclusive, bitCount)
+        }
+        return result
+    }
+
+    /**
      * Возвращает минимальный по числу префиксов набор CIDR, покрывающий всё пространство
      * [bitCount] бит за вычетом [excluded]. Результат отсортирован по возрастанию адресов
      * и не содержит перекрывающихся или соседних префиксов, которые можно объединить.

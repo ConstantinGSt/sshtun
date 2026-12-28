@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.VpnService
+import android.os.Build
 import android.os.ParcelFileDescriptor
 import androidx.core.app.NotificationCompat
 import com.proxyssh.MainActivity
@@ -295,6 +296,13 @@ class SshVpnService : VpnService() {
     /**
      * Формирует VpnService.Builder по требованиям AGENTS.md:
      * маршруты из GeoIP (без RU/IR), DNS 1.1.1.1, исключение своего процесса.
+     *
+     * ВАЖНО (Task 10.1): точный инвертированный список маршрутов для RU/IR слишком велик
+     * (десятки тысяч записей, > 3 МБ) и вызывает TransactionTooLargeException в Binder.
+     * Поэтому используем два безопасных режима:
+     * - API 33+: addRoute(0.0.0.0/0, ::/0) + excludeRoute() для укрупнённых RU/IR CIDR.
+     * - API 26-32: инвертированные разрешённые маршруты, но построенные из укрупнённых
+     *   исключений (/16 для IPv4, /32 для IPv6), чтобы общее число маршрутов было < 3000.
      */
     private fun establishTunInterface(router: GeoIpRouter): ParcelFileDescriptor? {
         AppLogger.i(TAG, "Настройка VpnService.Builder: MTU=${Tun2SocksEngine.DEFAULT_MTU}, DNS=$DNS_SERVER, маршруты без RU/IR")
@@ -307,13 +315,45 @@ class SshVpnService : VpnService() {
             // Публичный DNS: запросы уходят в TUN, а не провайдеру.
             .addDnsServer(DNS_SERVER)
 
-        val routes = router.allowedRoutes
-        // Исключённые RU/IR уже вычтены из 0.0.0.0/0 и ::/0 в GeoIpRouter.
-        routes.ipv4Routes.forEach { prefix ->
-            builder.addRoute(prefix.addressString, prefix.prefixLength)
-        }
-        routes.ipv6Routes.forEach { prefix ->
-            builder.addRoute(prefix.addressString, prefix.prefixLength)
+        val totalRoutesApplied: Int
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            // API 33+: нативные исключения маршрутов — самый компактный и точный вариант.
+            builder.addRoute("0.0.0.0", 0)
+            builder.addRoute("::", 0)
+
+            val excluded = router.coarsenedExcludedRoutes
+            excluded.ipv4Routes.forEach { prefix ->
+                // android.net.IpPrefix (API 33) — отдельный класс платформы, не наш IpPrefix.
+                builder.excludeRoute(android.net.IpPrefix(prefix.toInetAddress(), prefix.prefixLength))
+            }
+            excluded.ipv6Routes.forEach { prefix ->
+                builder.excludeRoute(android.net.IpPrefix(prefix.toInetAddress(), prefix.prefixLength))
+            }
+            totalRoutesApplied = 2 + excluded.totalRouteCount
+            AppLogger.i(
+                TAG,
+                "Режим маршрутизации: API>=33 excludeRoute. " +
+                    "Базовые маршруты=2 (0.0.0.0/0, ::/0), " +
+                    "исключения RU/IR: ipv4=${excluded.ipv4Routes.size}, ipv6=${excluded.ipv6Routes.size}, " +
+                    "всего записей=${totalRoutesApplied}"
+            )
+        } else {
+            // API 26-32: excludeRoute недоступен, используем инвертированные маршруты,
+            // вычисленные из укрупнённых исключений (лимит детализации /16 и /32).
+            val routes = router.coarsenedAllowedRoutes
+            routes.ipv4Routes.forEach { prefix ->
+                builder.addRoute(prefix.addressString, prefix.prefixLength)
+            }
+            routes.ipv6Routes.forEach { prefix ->
+                builder.addRoute(prefix.addressString, prefix.prefixLength)
+            }
+            totalRoutesApplied = routes.totalRouteCount
+            AppLogger.i(
+                TAG,
+                "Режим маршрутизации: API<33 инвертированные маршруты (coarsened). " +
+                    "ipv4=${routes.ipv4Routes.size}, ipv6=${routes.ipv6Routes.size}, " +
+                    "всего маршрутов=${totalRoutesApplied}"
+            )
         }
 
         // Критично (security): исключаем свой процесс, чтобы SSH и tun2socks шли напрямую,
@@ -326,6 +366,8 @@ class SshVpnService : VpnService() {
             throw IllegalStateException("Не удалось исключить пакет приложения из VPN")
         }
 
+        // Логируем итог перед establish(): это ключевая диагностика для TransactionTooLargeException.
+        AppLogger.i(TAG, "Итоговое число маршрутов перед Builder.establish(): $totalRoutesApplied")
         val fd = builder.establish()
         if (fd == null) {
             // На Android это обычно означает отсутствие VPN-разрешения или конфликт с другим VPN.
