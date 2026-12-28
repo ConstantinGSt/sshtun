@@ -37,3 +37,7 @@ signing.properties
 last_run.log
 .DS_Store
 Thumbs.db
+
+.kotlin/
+.gradle/
+build/
