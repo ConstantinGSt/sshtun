@@ -52,6 +52,11 @@ class MainActivity : ComponentActivity() {
         } else {
             // Пользователь отказал или система вернула отказ — VPN не запустится.
             AppLogger.w("MainActivity", "VPN-разрешение не получено (resultCode=${result.resultCode})")
+            android.widget.Toast.makeText(
+                this,
+                getString(R.string.vpn_permission_denied),
+                android.widget.Toast.LENGTH_SHORT
+            ).show()
         }
     }
 
@@ -117,12 +122,35 @@ class MainActivity : ComponentActivity() {
             Manifest.permission.POST_NOTIFICATIONS
         ) == PackageManager.PERMISSION_GRANTED
         if (!granted) {
+            // На Android 13+ без этого разрешения ForegroundService-уведомление VPN может быть скрыто
+            // или вызвать ошибку при запуске сервиса, поэтому запрашиваем разрешение заранее.
+            AppLogger.i("MainActivity", "POST_NOTIFICATIONS не выдано, запрашиваем разрешение")
             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            AppLogger.i("MainActivity", "POST_NOTIFICATIONS уже разрешено")
         }
     }
 
     private fun prepareAndConnect(profileId: Long) {
+        // Проверяем POST_NOTIFICATIONS перед стартом foreground VPN-сервиса (Android 13+).
+        // Не блокируем подключение жёстко: пользователь мог отклонить, но VPN-согласие важнее.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val notificationsGranted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!notificationsGranted) {
+                AppLogger.w(
+                    "MainActivity",
+                    "POST_NOTIFICATIONS не выдано перед подключением: запрашиваем повторно (foreground-уведомление может быть скрыто)"
+                )
+                // Повторный запрос на случай, если пользователь не выдал разрешение при старте Activity.
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+
         // VpnService.prepare() возвращает Intent согласия либо null, если разрешение уже есть.
+        // Это обязательный шаг перед Builder.establish()/startForeground VPN-сервиса.
         AppLogger.i("MainActivity", "Проверка VPN-разрешения через VpnService.prepare()")
         val consentIntent = VpnService.prepare(this)
         if (consentIntent != null) {

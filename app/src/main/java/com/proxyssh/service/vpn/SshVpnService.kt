@@ -94,12 +94,32 @@ class SshVpnService : VpnService() {
                     stopSelf()
                     return START_NOT_STICKY
                 }
+
+                // Защитная проверка: VPN-сервис нельзя запускать без системного согласия.
+                // Обычно prepare() вызывается в Activity, но сервис защищаем от прямого/ошибочного старта.
+                val consentIntent = prepare(this)
+                if (consentIntent != null) {
+                    AppLogger.e(TAG, "VPN-разрешение не выдано (VpnService.prepare() вернул Intent). Сервис не будет запущен.")
+                    updateConnectionStatus(ConnectionStatus.DISCONNECTED)
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+
                 AppLogger.i(TAG, "Получен ACTION_CONNECT (profileId=$profileId): запуск foreground VPN-сервиса")
                 // Foreground-требование Android: startForeground должен быть вызван сразу.
-                startForeground(
-                    NOTIFICATION_ID,
-                    buildNotification(ConnectionStatus.CONNECTING)
-                )
+                try {
+                    startForeground(
+                        NOTIFICATION_ID,
+                        buildNotification(ConnectionStatus.CONNECTING)
+                    )
+                } catch (e: Exception) {
+                    // На Android 13+ при отсутствии POST_NOTIFICATIONS/ограничениях FGS возможен сбой.
+                    // Логируем причину, чтобы она была видна в окне логов и в файле Downloads.
+                    AppLogger.e(TAG, "Не удалось запустить foreground-сервис: ${e.javaClass.simpleName}: ${e.message ?: "без сообщения"}", e)
+                    updateConnectionStatus(ConnectionStatus.DISCONNECTED)
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
                 handleConnect(profileId)
             }
             ACTION_DISCONNECT -> {
@@ -309,7 +329,12 @@ class SshVpnService : VpnService() {
         val fd = builder.establish()
         if (fd == null) {
             // На Android это обычно означает отсутствие VPN-разрешения или конфликт с другим VPN.
-            AppLogger.e(TAG, "VpnService.Builder.establish() вернул null (нет разрешения или конфликт VPN)")
+            val consentMissing = prepare(this) != null
+            if (consentMissing) {
+                AppLogger.e(TAG, "VpnService.Builder.establish() вернул null: VPN-разрешение отсутствует (prepare() != null)")
+            } else {
+                AppLogger.e(TAG, "VpnService.Builder.establish() вернул null: возможен конфликт с другим VPN или отказ системы")
+            }
         } else {
             AppLogger.i(TAG, "VpnService.Builder.establish() успешно вернул TUN fd")
         }
