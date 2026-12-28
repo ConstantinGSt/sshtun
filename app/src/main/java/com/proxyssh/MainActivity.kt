@@ -3,29 +3,35 @@ package com.proxyssh
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.res.stringResource
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.lifecycle.ViewModelProvider
+import com.proxyssh.ui.screens.MainScreen
+import com.proxyssh.ui.screens.MainViewModel
+import com.proxyssh.ui.theme.ProxySshTheme
 
-// Точка входа приложения: минимальный каркас Compose для проверки сборки.
+// Точка входа: связывает Compose-экран с ViewModel главного экрана.
 class MainActivity : ComponentActivity() {
+
+    private lateinit var viewModel: MainViewModel
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        viewModel = ViewModelProvider(
+            this,
+            MainViewModel.provideFactory(applicationContext)
+        )[MainViewModel::class.java]
+
         setContent {
-            MaterialTheme {
-                Surface(modifier = Modifier.fillMaxSize()) {
-                    Box(
-                        modifier = Modifier.fillMaxSize(),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(text = stringResource(R.string.app_name))
-                    }
-                }
+            ProxySshTheme {
+                val state by viewModel.uiState.collectAsState()
+                MainScreen(
+                    state = state,
+                    onProfileSelected = viewModel::onProfileSelected,
+                    onToggleConnection = viewModel::onToggleConnection,
+                    // Экран настроек будет реализован в Task 3.2.
+                    onSettingsClick = {}
+                )
             }
         }
     }

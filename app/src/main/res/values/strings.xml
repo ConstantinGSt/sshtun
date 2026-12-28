@@ -1,3 +1,17 @@
 <resources>
     <string name="app_name">ProxySSH</string>
+
+    <!-- Главный экран (Task 3.1). -->
+    <string name="main_no_servers">Нет профилей</string>
+    <string name="main_select_profile">Выбрать профиль сервера</string>
+    <string name="main_settings">Настройки</string>
+    <string name="main_status_label">Статус туннеля</string>
+    <string name="main_host_label">Текущий сервер</string>
+    <string name="main_session_label">Время сессии</string>
+
+    <!-- Состояния соединения. -->
+    <string name="status_disconnected">Отключено</string>
+    <string name="status_connecting">Подключение…</string>
+    <string name="status_connected">Подключено</string>
+    <string name="status_reconnecting">Переподключение…</string>
 </resources>
