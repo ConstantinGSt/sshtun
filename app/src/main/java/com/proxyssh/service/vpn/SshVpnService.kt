@@ -39,6 +39,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.net.InetSocketAddress
+import java.net.Socket
 
 /**
  * Фоновый VPN-сервис (Task 5.3).
@@ -221,52 +223,15 @@ class SshVpnService : VpnService() {
         AppLogger.i(TAG, "Профиль и секрет загружены (authType=${profile.authType}, locked=${profile.isLocked})")
 
         // 2. Офлайн GeoIP: маршруты «весь мир, кроме RU и IR» (чтение assets на Dispatchers.IO).
+        // Делаем заранее, чтобы к моменту поднятия TUN маршруты уже были готовы.
         AppLogger.i(TAG, "Шаг 2/6: загрузка GeoIP-маршрутов (исключение RU/IR)")
         val geoIpRouter = GeoIpRouter.load(applicationContext)
         AppLogger.i(TAG, "GeoIP-маршруты готовы (ipv4=${geoIpRouter.allowedRoutes.ipv4Routes.size}, ipv6=${geoIpRouter.allowedRoutes.ipv6Routes.size})")
 
-        // 3. Сначала поднимаем TUN (fail-closed): пока SSH не готов, трафик не утекает в обход.
-        AppLogger.i(TAG, "Шаг 3/6: создание TUN-интерфейса через VpnService.Builder")
-        val vpnInterface = establishTunInterface(geoIpRouter)
-            ?: throw IllegalStateException("Не удалось поднять TUN-интерфейс")
-        AppLogger.i(TAG, "TUN-интерфейс создан")
-
-        // Владение fd передаём Go-движку через detachFd, чтобы Android не закрыл его сам.
-        val tunFd = vpnInterface.detachFd()
-        pendingTunFd = tunFd
-
-        // 4. Локальный DNS-прокси (UDP 127.0.0.1:1053 -> DNS-over-TCP через SOCKS5 10808).
-        AppLogger.i(TAG, "Шаг 4/6: запуск локального DNS-прокси (127.0.0.1:1053 -> DNS-over-TCP)")
-        val dnsProxy = LocalDnsProxy(
-            bindHost = LocalDnsProxy.DEFAULT_BIND_HOST,
-            bindPort = LocalDnsProxy.DEFAULT_BIND_PORT,
-            socksHost = LocalDnsProxy.DEFAULT_SOCKS_HOST,
-            socksPort = LocalDnsProxy.DEFAULT_SOCKS_PORT,
-            upstreamDnsHost = DNS_SERVER,
-            upstreamDnsPort = LocalDnsProxy.DEFAULT_UPSTREAM_DNS_PORT,
-            ioDispatcher = Dispatchers.IO
-        )
-        // Поле присваиваем до старта, чтобы отмена корутины всё равно остановила прокси.
-        localDnsProxy = dnsProxy
-        withContext(Dispatchers.IO) { dnsProxy.start() }
-
-        // 5. tun2socks: TUN fd -> локальный SOCKS5 127.0.0.1:10808.
-        AppLogger.i(TAG, "Шаг 5/6: запуск tun2socks (TUN -> SOCKS5 127.0.0.1:10808)")
-        val engine = Tun2SocksEngine(
-            context = applicationContext,
-            mtu = Tun2SocksEngine.DEFAULT_MTU,
-            socksHost = SshTunnelManager.DEFAULT_SOCKS_HOST,
-            socksPort = SshTunnelManager.DEFAULT_SOCKS_PORT
-        )
-        // Аналогично: при отмене cleanup увидит движок и вызовет stop().
-        tun2SocksEngine = engine
-        withContext(Dispatchers.IO) { engine.start(tunFd) }
-        // Движок успешно запущен и теперь владеет fd — вручную его не закрываем.
-        pendingTunFd = -1
-        AppLogger.i(TAG, "tun2socks запущен")
-
-        // 6. SSH-туннель + супервизор реконнекта (локальный SOCKS5 поднимается внутри).
-        AppLogger.i(TAG, "Шаг 6/6: запуск SSH-туннеля и супервизора реконнекта")
+        // 3. Сначала поднимаем SSH и локальный SOCKS5 (127.0.0.1:10808).
+        // ВАЖНО (Task 11.1): TUN/tun2socks запускаем только после того, как SOCKS5 реально слушает,
+        // иначе движок стартует без апстрима и соединение падает на старте.
+        AppLogger.i(TAG, "Шаг 3/6: запуск SSH-туннеля и локального SOCKS5 (127.0.0.1:10808)")
         val tunnel = SshTunnelManager(
             ioDispatcher = Dispatchers.IO,
             localSocksHost = SshTunnelManager.DEFAULT_SOCKS_HOST,
@@ -282,6 +247,54 @@ class SshVpnService : VpnService() {
 
         // Первичное подключение: ошибка пробрасывается и приводит к остановке сервиса.
         connectionSupervisor.connect(profile, secret)
+        // Явно проверяем, что локальный SOCKS5-порт действительно слушается, прежде чем идти дальше.
+        ensureSocksPortListening(
+            host = SshTunnelManager.DEFAULT_SOCKS_HOST,
+            port = SshTunnelManager.DEFAULT_SOCKS_PORT
+        )
+        AppLogger.i(TAG, "Локальный SOCKS5 подтверждён: ${SshTunnelManager.DEFAULT_SOCKS_HOST}:${SshTunnelManager.DEFAULT_SOCKS_PORT} слушает")
+
+        // 4. Локальный DNS-прокси (UDP 127.0.0.1:1053 -> DNS-over-TCP через SOCKS5 10808).
+        // Запускаем только после готовности SOCKS5, т.к. прокси шлёт DNS именно через него.
+        AppLogger.i(TAG, "Шаг 4/6: запуск локального DNS-прокси (127.0.0.1:1053 -> DNS-over-TCP через SOCKS5)")
+        val dnsProxy = LocalDnsProxy(
+            bindHost = LocalDnsProxy.DEFAULT_BIND_HOST,
+            bindPort = LocalDnsProxy.DEFAULT_BIND_PORT,
+            socksHost = LocalDnsProxy.DEFAULT_SOCKS_HOST,
+            socksPort = LocalDnsProxy.DEFAULT_SOCKS_PORT,
+            upstreamDnsHost = DNS_SERVER,
+            upstreamDnsPort = LocalDnsProxy.DEFAULT_UPSTREAM_DNS_PORT,
+            ioDispatcher = Dispatchers.IO
+        )
+        // Поле присваиваем до старта, чтобы отмена корутины всё равно остановила прокси.
+        localDnsProxy = dnsProxy
+        withContext(Dispatchers.IO) { dnsProxy.start() }
+
+        // 5. Только теперь поднимаем TUN: SOCKS5 и DNS уже готовы принимать трафик.
+        // С этого момента пакеты идут в TUN, поэтому движок должен стартовать сразу после establish().
+        AppLogger.i(TAG, "Шаг 5/6: создание TUN-интерфейса через VpnService.Builder")
+        val vpnInterface = establishTunInterface(geoIpRouter)
+            ?: throw IllegalStateException("Не удалось поднять TUN-интерфейс")
+        AppLogger.i(TAG, "TUN-интерфейс создан")
+
+        // Владение fd передаём Go-движку через detachFd, чтобы Android не закрыл его сам.
+        val tunFd = vpnInterface.detachFd()
+        pendingTunFd = tunFd
+
+        // 6. tun2socks: TUN fd -> локальный SOCKS5 127.0.0.1:10808.
+        AppLogger.i(TAG, "Шаг 6/6: запуск tun2socks (TUN -> SOCKS5 127.0.0.1:10808)")
+        val engine = Tun2SocksEngine(
+            context = applicationContext,
+            mtu = Tun2SocksEngine.DEFAULT_MTU,
+            socksHost = SshTunnelManager.DEFAULT_SOCKS_HOST,
+            socksPort = SshTunnelManager.DEFAULT_SOCKS_PORT
+        )
+        // Аналогично: при отмене cleanup увидит движок и вызовет stop().
+        tun2SocksEngine = engine
+        withContext(Dispatchers.IO) { engine.start(tunFd) }
+        // Движок успешно запущен и теперь владеет fd — вручную его не закрываем.
+        pendingTunFd = -1
+        AppLogger.i(TAG, "tun2socks запущен")
 
         // Зеркалируем статус супервизора (CONNECTED/RECONNECTING/DISCONNECTED) в UI и уведомление.
         updateConnectionStatus(connectionSupervisor.connectionStatus.value)
@@ -291,6 +304,29 @@ class SshVpnService : VpnService() {
             }
         }
         AppLogger.i(TAG, "Подключение завершено: VPN активен")
+    }
+
+    /**
+     * Проверяет, что локальный SOCKS5-порт реально слушается после запуска SSH-туннеля.
+     *
+     * Это защита от гонки/скрытого сбоя старта: прежде чем поднимать TUN и tun2socks,
+     * убеждаемся, что апстрим 127.0.0.1:10808 доступен. Сокет открывается только на loopback
+     * и сразу закрывается; данные не отправляются.
+     */
+    private suspend fun ensureSocksPortListening(host: String, port: Int) {
+        withContext(Dispatchers.IO) {
+            val socket = Socket()
+            try {
+                socket.connect(InetSocketAddress(host, port), SOCKS_PORT_CHECK_TIMEOUT_MS)
+            } catch (e: Exception) {
+                // Не логируем адрес как чувствительный пользовательский ввод (это фиксированный loopback),
+                // но пишем причину для диагностики.
+                AppLogger.e(TAG, "Проверка локального SOCKS5-порта не пройдена: ${e.javaClass.simpleName}: ${e.message ?: "без сообщения"}", e)
+                throw IllegalStateException("Локальный SOCKS5-прокси не слушает $host:$port", e)
+            } finally {
+                runCatching { socket.close() }
+            }
+        }
     }
 
     /**
@@ -505,6 +541,8 @@ class SshVpnService : VpnService() {
         private const val NOTIFICATION_ID = 1001
         private const val DISCONNECT_REQUEST_CODE = 1002
         private const val CONTENT_REQUEST_CODE = 1003
+        // Таймаут проверки, что локальный SOCKS5-порт реально слушает перед стартом TUN/tun2socks.
+        private const val SOCKS_PORT_CHECK_TIMEOUT_MS = 2_000
 
         // Публичный DNS (запросы заворачиваются в TUN/tun2socks).
         private const val DNS_SERVER = "1.1.1.1"
