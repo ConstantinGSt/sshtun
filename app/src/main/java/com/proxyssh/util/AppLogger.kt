@@ -1,15 +1,24 @@
 package com.proxyssh.util
 
+import android.content.ContentValues
+import android.content.Context
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import java.io.File
+import java.io.FileOutputStream
 import java.io.PrintWriter
 import java.io.StringWriter
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 
 /**
  * Глобальный логгер приложения (Task 9.1).
@@ -28,6 +37,9 @@ object AppLogger {
     /** Максимальное число строк в буфере, чтобы не раздувать память при долгой сессии. */
     const val MAX_LINES: Int = 500
 
+    /** Имя файла лога в системной папке Downloads (Task 9.2). */
+    const val LOG_FILE_NAME: String = "ProxySSH_log.txt"
+
     // Формат времени фиксированный (UTC-подобный локальный не нужен; HH:mm:ss достаточно для отладки).
     private val timeFormat: ThreadLocal<SimpleDateFormat> = ThreadLocal.withInitial {
         SimpleDateFormat("HH:mm:ss.SSS", Locale.US).apply {
@@ -40,6 +52,74 @@ object AppLogger {
 
     /** Наблюдаемый снимок логов (последние [MAX_LINES] строк). */
     val lines: StateFlow<List<String>> = _lines.asStateFlow()
+
+    // Application context для доступа к ContentResolver/файловой системе. Не держит Activity.
+    @Volatile
+    private var appContext: Context? = null
+
+    // Однопоточный executor: запись в файл идёт асинхронно и последовательно,
+    // чтобы не блокировать сетевые потоки (SSH/VPN/DNS) и не перемешивать строки.
+    // Альтернатива: корутины + Mutex, но AppLogger — singleton без lifecycle-scope.
+    private val fileExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "AppLogger-FileWriter").apply { isDaemon = true }
+    }
+
+    // Uri записи в MediaStore.Downloads (API 29+). null пока не инициализирован или недоступен.
+    @Volatile
+    private var mediaStoreUri: android.net.Uri? = null
+
+    // Прямой файл для API 26-28 (Environment.DIRECTORY_DOWNLOADS). null если не используется.
+    @Volatile
+    private var legacyFile: File? = null
+
+    // Гарантируем однократную инициализацию файловой цели.
+    @Volatile
+    private var fileSinkReady: Boolean = false
+
+    private val initLock = Any()
+
+    /**
+     * Инициализирует запись логов в системную папку Downloads (Task 9.2).
+     * Безопасно вызывать многократно (из Activity/Service) — повторная инициализация игнорируется.
+     *
+     * Контекст сохраняется как applicationContext, поэтому утечки Activity не происходит.
+     */
+    fun init(context: Context) {
+        val app = context.applicationContext
+        appContext = app
+        if (fileSinkReady) return
+        synchronized(initLock) {
+            if (fileSinkReady) return
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    // Android 10+: MediaStore.Downloads, без разрешений на запись в память.
+                    mediaStoreUri = resolveOrCreateDownloadsEntry(app)
+                } else {
+                    // Android 8-9: прямой путь в системную папку Downloads (без лишних разрешений
+                    // по условию задачи; доступ может зависеть от устройства/политик).
+                    val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                    if (!dir.exists()) dir.mkdirs()
+                    legacyFile = File(dir, LOG_FILE_NAME)
+                }
+                fileSinkReady = true
+                // Сбрасываем уже накопленные in-memory логи в файл, чтобы не терять ранние события.
+                val snapshot = _lines.value
+                if (snapshot.isNotEmpty()) {
+                    val payload = snapshot.joinToString(separator = "\n", postfix = "\n")
+                    fileExecutor.execute {
+                        try {
+                            appendToFileSink(app, payload)
+                        } catch (t: Throwable) {
+                            android.util.Log.w("AppLogger", "Не удалось записать начальный снимок лога в файл", t)
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
+                // Не роняем приложение из-за проблем с файловым логом: in-memory лог продолжит работать.
+                android.util.Log.w("AppLogger", "Не удалось инициализировать файловый лог в Downloads", t)
+            }
+        }
+    }
 
     /** Добавляет информационное сообщение с тегом компонента. */
     fun i(tag: String, message: String) {
@@ -56,10 +136,29 @@ object AppLogger {
         append("E", tag, message, throwable)
     }
 
-    /** Очищает буфер логов (кнопка «Очистить лог», Task 9.2/9.3). */
+    /**
+     * Очищает буфер логов в памяти и файл в Downloads (кнопка «Очистить лог»).
+     * Файловая очистка выполняется асинхронно, чтобы не блокировать UI.
+     */
     fun clear() {
         _lines.value = emptyList()
+        val ctx = appContext ?: return
+        // Сбрасываем файловую цель и пересоздаём пустой файл, чтобы очистка была надёжной
+        // даже если предыдущий Uri/файл стал недоступен.
+        fileExecutor.execute {
+            try {
+                clearFileSink(ctx)
+            } catch (t: Throwable) {
+                android.util.Log.w("AppLogger", "Не удалось очистить файловый лог", t)
+            }
+        }
     }
+
+    /**
+     * Возвращает текущий лог одной строкой (для копирования/экспорта в следующих задачах).
+     * Секреты уже отфильтрованы на этапе записи.
+     */
+    fun snapshotText(): String = _lines.value.joinToString(separator = "\n")
 
     @Synchronized
     private fun append(level: String, tag: String, message: String, throwable: Throwable?) {
@@ -80,6 +179,100 @@ object AppLogger {
             val merged = current + newLines
             if (merged.size <= MAX_LINES) merged else merged.takeLast(MAX_LINES)
         }
+        // Зеркалируем в файл Downloads асинхронно (Task 9.2).
+        val ctx = appContext
+        if (ctx != null) {
+            val payload = newLines.joinToString(separator = "\n", postfix = "\n")
+            fileExecutor.execute {
+                try {
+                    appendToFileSink(ctx, payload)
+                } catch (t: Throwable) {
+                    // Не используем AppLogger.* здесь, чтобы избежать рекурсии при ошибке записи.
+                    android.util.Log.w("AppLogger", "Не удалось записать строку лога в файл", t)
+                }
+            }
+        }
+    }
+
+    /**
+     * Дописывает готовый (уже санитайзированный) текст в файл лога в Downloads.
+     * Вызывается ТОЛЬКО с fileExecutor.
+     */
+    private fun appendToFileSink(context: Context, payload: String) {
+        ensureFileSinkReady(context)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val uri = mediaStoreUri ?: return
+            // "wa" = write+append: дописываем в конец без перезаписи существующего содержимого.
+            context.contentResolver.openOutputStream(uri, "wa")?.use { out ->
+                out.write(payload.toByteArray(Charsets.UTF_8))
+                out.flush()
+            }
+        } else {
+            val file = legacyFile ?: return
+            FileOutputStream(file, true).use { out ->
+                out.write(payload.toByteArray(Charsets.UTF_8))
+                out.flush()
+            }
+        }
+    }
+
+    /**
+     * Очищает файл лога в Downloads. Вызывается ТОЛЬКО с fileExecutor.
+     * Для MediaStore перезаписываем содержимое через режим "rwt" (truncate).
+     */
+    private fun clearFileSink(context: Context) {
+        ensureFileSinkReady(context)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val uri = mediaStoreUri ?: return
+            // "rwt" обрезает файл до нуля, сохраняя ту же запись MediaStore.
+            context.contentResolver.openOutputStream(uri, "rwt")?.use { out ->
+                out.write(ByteArray(0))
+                out.flush()
+            }
+        } else {
+            val file = legacyFile ?: return
+            // Перезапись пустым содержимым; файл остаётся в Downloads.
+            FileOutputStream(file, false).use { out ->
+                out.flush()
+            }
+        }
+    }
+
+    /** Ленивая повторная инициализация файловой цели (если init() ещё не вызывался или сорвался). */
+    private fun ensureFileSinkReady(context: Context) {
+        if (fileSinkReady) return
+        init(context)
+    }
+
+    /**
+     * Находит существующую запись ProxySSH_log.txt в MediaStore.Downloads или создаёт новую.
+     * Возвращает Uri для последующей записи. Вызывать только на API 29+.
+     */
+    private fun resolveOrCreateDownloadsEntry(context: Context): android.net.Uri? {
+        val resolver = context.contentResolver
+        val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        val relativePath = Environment.DIRECTORY_DOWNLOADS + "/"
+
+        // Сначала пытаемся найти уже существующий наш файл, чтобы не плодить дубликаты.
+        val projection = arrayOf(MediaStore.Downloads._ID)
+        val selection = "${MediaStore.Downloads.DISPLAY_NAME}=? AND ${MediaStore.Downloads.RELATIVE_PATH}=?"
+        val selectionArgs = arrayOf(LOG_FILE_NAME, relativePath)
+        resolver.query(collection, projection, selection, selectionArgs, null)?.use { cursor ->
+            val idIndex = cursor.getColumnIndex(MediaStore.Downloads._ID)
+            if (idIndex >= 0 && cursor.moveToFirst()) {
+                val id = cursor.getLong(idIndex)
+                return android.content.ContentUris.withAppendedId(collection, id)
+            }
+        }
+
+        // Файла нет — создаём новую запись в Downloads.
+        val values = ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, LOG_FILE_NAME)
+            put(MediaStore.Downloads.MIME_TYPE, "text/plain")
+            put(MediaStore.Downloads.RELATIVE_PATH, relativePath)
+            // IS_PENDING не ставим: файл сразу доступен пользователю; пишем небольшими append-ами.
+        }
+        return resolver.insert(collection, values)
     }
 
     private fun stackTraceToString(throwable: Throwable): String {

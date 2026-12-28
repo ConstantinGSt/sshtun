@@ -64,4 +64,8 @@
     <string name="vpn_notification_channel_description">Статус SSH VPN-подключения</string>
     <string name="vpn_notification_title">ProxySSH</string>
     <string name="vpn_notification_disconnect">Отключить</string>
+
+    <!-- Логи (Task 9.2). -->
+    <string name="main_clear_log">Очистить лог</string>
+    <string name="main_log_cleared">Лог очищен</string>
 </resources>

@@ -80,6 +80,8 @@ class SshVpnService : VpnService() {
 
     override fun onCreate() {
         super.onCreate()
+        // Инициализируем файловый лог как можно раньше, чтобы фиксировать весь жизненный цикл сервиса.
+        AppLogger.init(applicationContext)
         createNotificationChannel()
     }
 

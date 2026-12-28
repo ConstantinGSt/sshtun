@@ -57,6 +57,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Включаем запись логов в Downloads как можно раньше (Task 9.2).
+        AppLogger.init(applicationContext)
+        AppLogger.i("MainActivity", "Activity создана, файловый лог инициализирован")
         viewModel = ViewModelProvider(
             this,
             MainViewModel.provideFactory(applicationContext)
@@ -95,7 +98,12 @@ class MainActivity : ComponentActivity() {
                                 stopVpnService()
                             }
                         },
-                        onSettingsClick = { showSettings = true }
+                        onSettingsClick = { showSettings = true },
+                        // Task 9.2: очистка буфера логов и файла ProxySSH_log.txt в Downloads.
+                        onClearLog = {
+                            AppLogger.clear()
+                            AppLogger.i("MainActivity", "Лог очищен пользователем")
+                        }
                     )
                 }
             }
