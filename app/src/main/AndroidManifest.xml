@@ -5,9 +5,8 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- Мониторинг активной сети (Wi-Fi/LTE) для автопереподключения SSH-сессии. -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-    <!-- Foreground-сервис VPN с постоянным уведомлением (Android 8+ / 14+). -->
+    <!-- Foreground-сервис VPN с постоянным уведомлением (обязательно с Android 8+). -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <!-- Показ уведомления сервиса на Android 13+. -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
@@ -25,19 +24,18 @@
             </intent-filter>
         </activity>
 
-        <!-- VpnService с привязкой только системного VPN-фреймворка. -->
+        <!-- VpnService с привязкой только системного VPN-фреймворка.
+             Task 8.1: убраны атрибуты Android 14+ (FOREGROUND_SERVICE_SPECIAL_USE,
+             foregroundServiceType="specialUse" и property SPECIAL_USE_FGS_SUBTYPE),
+             т.к. при targetSdk 33 и на устройствах Android 13 они вызывают проблемы
+             совместимости/установки. BIND_VPN_SERVICE остаётся — это ключевая защита. -->
         <service
             android:name=".service.vpn.SshVpnService"
             android:exported="false"
-            android:foregroundServiceType="specialUse"
             android:permission="android.permission.BIND_VPN_SERVICE">
             <intent-filter>
                 <action android:name="android.net.VpnService" />
             </intent-filter>
-            <!-- Требуется на Android 14+ для foregroundServiceType="specialUse". -->
-            <property
-                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="vpn" />
         </service>
     </application>
 
