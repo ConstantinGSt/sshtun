@@ -7,6 +7,7 @@ import com.proxyssh.domain.models.AuthType
 import com.proxyssh.domain.models.ConnectionStatus
 import com.proxyssh.domain.models.ServerProfile
 import com.proxyssh.domain.models.ServerSecret
+import com.proxyssh.domain.repository.ServerRepository
 import com.proxyssh.domain.validation.HostValidator
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -32,12 +33,15 @@ class SshTunnelException(message: String, cause: Throwable? = null) : Exception(
  * @param localSocksHost адрес прослушивания локального SOCKS5 (только loopback).
  * @param localSocksPort порт локального SOCKS5 для tun2socks (по умолчанию 10808).
  * @param connectTimeoutMs таймаут TCP-подключения SSH и открытия direct-tcpip-каналов.
+ * @param serverRepository репозиторий профилей; используется для блокировки секрета
+ *   (`markServerAsVerified`) после первой успешной авторизации.
  */
 class SshTunnelManager(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     val localSocksHost: String = DEFAULT_SOCKS_HOST,
     val localSocksPort: Int = DEFAULT_SOCKS_PORT,
-    private val connectTimeoutMs: Int = DEFAULT_CONNECT_TIMEOUT_MS
+    private val connectTimeoutMs: Int = DEFAULT_CONNECT_TIMEOUT_MS,
+    private val serverRepository: ServerRepository? = null
 ) {
     init {
         // Прокси должен быть доступен только с loopback, иначе туннель откроется наружу.
@@ -91,6 +95,10 @@ class SshTunnelManager(
                     )
                     newProxy.start()
 
+                    // Авторизация и прокси подняты: фиксируем успех в репозитории,
+                    // чтобы залочить пароль/ключ (после ошибки записи соединение откатится).
+                    lockSecretAfterFirstConnect(profile)
+
                     session = newSession
                     socksProxy = newProxy
                     _connectionStatus.value = ConnectionStatus.CONNECTED
@@ -116,6 +124,20 @@ class SshTunnelManager(
                 _connectionStatus.value = ConnectionStatus.DISCONNECTED
             }
         }
+    }
+
+    /**
+     * Помечает профиль как проверенный после первой успешной авторизации.
+     * Вынесено в отдельный метод, чтобы логику можно было покрыть unit-тестом
+     * без реального SSH-сервера.
+     */
+    internal suspend fun lockSecretAfterFirstConnect(profile: ServerProfile) {
+        // Несохранённый профиль (id = 0) залочить в БД невозможно и не нужно.
+        if (profile.id <= 0L) return
+        // Повторные реконнекты уже залоченного профиля не требуют лишней записи в БД.
+        if (profile.isLocked) return
+        // Репозиторий может отсутствовать только в изолированных тестах/сценариях без БД.
+        serverRepository?.markServerAsVerified(profile.id)
     }
 
     private fun disconnectInternal() {

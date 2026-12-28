@@ -4,6 +4,10 @@ import com.proxyssh.domain.models.AuthType
 import com.proxyssh.domain.models.ConnectionStatus
 import com.proxyssh.domain.models.ServerProfile
 import com.proxyssh.domain.models.ServerSecret
+import com.proxyssh.domain.repository.ServerRepository
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -51,13 +55,74 @@ class SshTunnelManagerTest {
         }
     }
 
+    @Test
+    fun locksSecretAfterSuccessfulConnect() = runBlocking {
+        val repository = FakeServerRepository()
+        val manager = SshTunnelManager(serverRepository = repository)
+        val profile = profile(id = 7L, isLocked = false)
+
+        // Имитируем ветку успешного подключения: профиль должен быть помечен как verified.
+        manager.lockSecretAfterFirstConnect(profile)
+
+        assertEquals(listOf(7L), repository.verifiedIds)
+    }
+
+    @Test
+    fun doesNotLockUnsavedOrAlreadyLockedProfile() = runBlocking {
+        val repository = FakeServerRepository()
+        val manager = SshTunnelManager(serverRepository = repository)
+
+        manager.lockSecretAfterFirstConnect(profile(id = 0L, isLocked = false))
+        manager.lockSecretAfterFirstConnect(profile(id = 8L, isLocked = true))
+
+        assertEquals(emptyList<Long>(), repository.verifiedIds)
+    }
+
+    @Test
+    fun validationFailureDoesNotLockSecret() = runBlocking {
+        val repository = FakeServerRepository()
+        val manager = SshTunnelManager(serverRepository = repository)
+        val invalidProfile = profile(id = 9L, host = "bad_host")
+
+        assertThrows(IllegalArgumentException::class.java) {
+            runBlocking { manager.connect(invalidProfile, ServerSecret.Password("test-pass")) }
+        }
+        assertEquals(emptyList<Long>(), repository.verifiedIds)
+    }
+
     private fun profile(
+        id: Long = 0L,
         host: String = "127.0.0.1",
-        authType: AuthType = AuthType.PASSWORD
+        authType: AuthType = AuthType.PASSWORD,
+        isLocked: Boolean = false
     ) = ServerProfile(
+        id = id,
         host = host,
         port = 2222,
         username = "tester",
-        authType = authType
+        authType = authType,
+        isLocked = isLocked
     )
+
+    /** Фейковый репозиторий: фиксирует вызовы markServerAsVerified без Room и Android. */
+    private class FakeServerRepository : ServerRepository {
+        val verifiedIds = mutableListOf<Long>()
+        private val profiles = MutableStateFlow<List<ServerProfile>>(emptyList())
+
+        override fun observeProfiles(): Flow<List<ServerProfile>> = profiles.map { it }
+
+        override suspend fun getProfile(id: Long): ServerProfile? = null
+
+        override suspend fun saveProfile(profile: ServerProfile, secret: String?): Long = profile.id
+
+        override suspend fun deleteProfile(id: Long) = Unit
+
+        override suspend fun getSecret(id: Long): String? = null
+
+        override suspend fun replaceSecret(id: Long, secret: String) = Unit
+
+        override suspend fun markServerAsVerified(id: Long) {
+            verifiedIds += id
+        }
+    }
 }
