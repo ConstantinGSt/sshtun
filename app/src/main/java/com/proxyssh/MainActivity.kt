@@ -8,6 +8,7 @@ import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.LocalActivityResultRegistryOwner
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.CompositionLocalProvider
@@ -18,6 +19,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.platform.LocalSavedStateRegistryOwner
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModelProvider
 import com.proxyssh.domain.models.ConnectionStatus
@@ -94,7 +97,20 @@ class MainActivity : ComponentActivity() {
                 LanguageManager.localizedContext(this@MainActivity, appLanguage)
             }
 
-            CompositionLocalProvider(LocalContext provides localizedContext) {
+            // Task 25.1: явно провайдим владельцев ActivityResultRegistry/Lifecycle/SavedState.
+            // Почему: мы подменяем LocalContext на локализованный контекст (не Activity), и
+            // rememberLauncherForActivityResult внутри SettingsScreen/ServerEditScreen ищет
+            // ActivityResultRegistryOwner через CompositionLocal; без явного provide возможен
+            // IllegalStateException "No ActivityResultRegistryOwner was provided...".
+            // Альтернатива: не заменять LocalContext, а использовать AppCompat per-app locales,
+            // но это пересоздаёт Activity и противоречит требованию мгновенного переключения.
+            @Suppress("DEPRECATION") // LocalLifecycleOwner/LocalSavedStateRegistryOwner из ui.platform — стабильно для этого стека Compose.
+            CompositionLocalProvider(
+                LocalContext provides localizedContext,
+                LocalActivityResultRegistryOwner provides this@MainActivity,
+                LocalLifecycleOwner provides this@MainActivity,
+                LocalSavedStateRegistryOwner provides this@MainActivity
+            ) {
                 ProxySshTheme {
                     // Простая навигация между главным экраном и экраном серверов.
                     var showSettings by rememberSaveable { mutableStateOf(false) }
@@ -119,6 +135,10 @@ class MainActivity : ComponentActivity() {
                         val state by viewModel.uiState.collectAsState()
                         MainScreen(
                             state = state,
+                            currentLanguage = appLanguage,
+                            onLanguageSelected = { selected ->
+                                LanguageManager.setLanguage(applicationContext, selected)
+                            },
                             onProfileSelected = viewModel::onProfileSelected,
                             // Подключение требует системного согласия VpnService.prepare(),
                             // отключение отправляет ACTION_DISCONNECT в сервис.

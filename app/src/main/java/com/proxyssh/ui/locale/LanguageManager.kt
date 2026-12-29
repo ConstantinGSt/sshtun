@@ -27,7 +27,7 @@ enum class AppLanguage(val tag: String, val nativeLabel: String) {
 }
 
 /**
- * Менеджер языка приложения (Task 23.1).
+ * Менеджер языка приложения (Task 23.1, обновлено Task 25.1).
  *
  * Почему singleton + SharedPreferences (а не DataStore):
  * - нужен синхронный доступ при старте Activity, чтобы сразу обернуть контекст;
@@ -36,7 +36,7 @@ enum class AppLanguage(val tag: String, val nativeLabel: String) {
  * пересоздаёт Activity; требование задачи — мгновенное переключение без перезапуска.
  *
  * Выбранный язык хранится как явное значение "ru"/"en". Если пользователь ещё не выбирал,
- * по умолчанию берём язык системы (ru -> русский, иначе -> английский).
+ * по умолчанию используется English (Task 25.1); ручной выбор сохраняется и имеет приоритет.
  */
 object LanguageManager {
 
@@ -63,8 +63,9 @@ object LanguageManager {
             // Пользователь уже сделал ручной выбор — уважаем его.
             AppLanguage.fromTag(saved)
         } else {
-            // Первый запуск: определяем язык системы устройства.
-            defaultFromSystem()
+            // Task 25.1: по умолчанию English при первом запуске (без автоопределения по системе),
+            // чтобы поведение было предсказуемым; пользователь может переключить язык вручную.
+            AppLanguage.ENGLISH
         }
         initialized = true
     }
@@ -92,9 +93,4 @@ object LanguageManager {
         return base.createConfigurationContext(config)
     }
 
-    /** Язык по умолчанию: русский для ru-локали системы, иначе английский. */
-    private fun defaultFromSystem(): AppLanguage {
-        val systemTag = Locale.getDefault().language.lowercase(Locale.ROOT)
-        return if (systemTag == "ru") AppLanguage.RUSSIAN else AppLanguage.ENGLISH
-    }
 }

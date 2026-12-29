@@ -26,6 +26,8 @@ bouncyCastle = "1.78.1"
 # Базовые AndroidX-зависимости для минимального Compose-приложения.
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
 androidx-lifecycle-runtime-ktx = { group = "androidx.lifecycle", name = "lifecycle-runtime-ktx", version.ref = "lifecycleRuntimeKtx" }
+# Нужен для LocalLifecycleOwner в Compose (Task 25.1: явная передача владельцев в CompositionLocalProvider).
+androidx-lifecycle-runtime-compose = { group = "androidx.lifecycle", name = "lifecycle-runtime-compose", version.ref = "lifecycleRuntimeKtx" }
 androidx-activity-compose = { group = "androidx.activity", name = "activity-compose", version.ref = "activityCompose" }
 # BOM фиксирует совместимые версии всех артефактов Compose.
 androidx-compose-bom = { group = "androidx.compose", name = "compose-bom", version.ref = "composeBom" }

@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -65,6 +66,7 @@ import com.proxyssh.R
 import com.proxyssh.domain.models.AuthType
 import com.proxyssh.domain.models.ConnectionStatus
 import com.proxyssh.domain.models.ServerProfile
+import com.proxyssh.ui.locale.AppLanguage
 import com.proxyssh.ui.theme.ProxySshTheme
 import com.proxyssh.util.AppLogger
 import java.util.Locale
@@ -77,6 +79,9 @@ import java.util.Locale
 @Composable
 fun MainScreen(
     state: MainUiState,
+    // Task 25.1: переключатель языка на Top Bar главного экрана.
+    currentLanguage: AppLanguage = AppLanguage.ENGLISH,
+    onLanguageSelected: (AppLanguage) -> Unit = {},
     onProfileSelected: (ServerProfile) -> Unit,
     onToggleConnection: () -> Unit,
     onSettingsClick: () -> Unit,
@@ -93,6 +98,8 @@ fun MainScreen(
         topBar = {
             MainTopBar(
                 state = state,
+                currentLanguage = currentLanguage,
+                onLanguageSelected = onLanguageSelected,
                 onProfileSelected = onProfileSelected,
                 onSettingsClick = onSettingsClick
             )
@@ -176,6 +183,8 @@ fun MainScreen(
 @Composable
 private fun MainTopBar(
     state: MainUiState,
+    currentLanguage: AppLanguage,
+    onLanguageSelected: (AppLanguage) -> Unit,
     onProfileSelected: (ServerProfile) -> Unit,
     onSettingsClick: () -> Unit
 ) {
@@ -236,6 +245,12 @@ private fun MainTopBar(
             }
         },
         actions = {
+            // Task 25.1: компактный переключатель языка EN/RU на главном экране.
+            // Размещён слева от шестерёнки настроек; выбор сохраняется через LanguageManager.
+            LanguageToggle(
+                currentLanguage = currentLanguage,
+                onLanguageSelected = onLanguageSelected
+            )
             IconButton(onClick = onSettingsClick) {
                 Icon(
                     imageVector = Icons.Filled.Settings,
@@ -244,6 +259,56 @@ private fun MainTopBar(
             }
         }
     )
+}
+
+/**
+ * Компактный переключатель языка для Top Bar (Task 25.1).
+ *
+ * Показывает два варианта EN/RU; активный выделен цветом/жирностью.
+ * Почему TextButton, а не SegmentedButton: не требует экспериментального API и занимает минимум места.
+ */
+@Composable
+private fun LanguageToggle(
+    currentLanguage: AppLanguage,
+    onLanguageSelected: (AppLanguage) -> Unit
+) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        LanguageToggleItem(
+            label = "EN",
+            selected = currentLanguage == AppLanguage.ENGLISH,
+            onClick = { onLanguageSelected(AppLanguage.ENGLISH) }
+        )
+        Text(
+            text = "/",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        LanguageToggleItem(
+            label = "RU",
+            selected = currentLanguage == AppLanguage.RUSSIAN,
+            onClick = { onLanguageSelected(AppLanguage.RUSSIAN) }
+        )
+    }
+}
+
+@Composable
+private fun LanguageToggleItem(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    TextButton(
+        onClick = onClick,
+        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+        modifier = Modifier.height(36.dp)
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
 }
 
 @Composable
