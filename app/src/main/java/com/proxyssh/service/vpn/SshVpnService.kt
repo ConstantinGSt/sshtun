@@ -21,6 +21,7 @@ import com.proxyssh.domain.models.ServerSecret
 import com.proxyssh.domain.repository.ServerRepository
 import com.proxyssh.service.dns.LocalDnsProxy
 import com.proxyssh.service.network.AndroidNetworkMonitor
+import com.proxyssh.service.ssh.SocketProtector
 import com.proxyssh.service.ssh.SshConnectionSupervisor
 import com.proxyssh.service.ssh.SshTunnelManager
 import com.proxyssh.util.AppLogger
@@ -151,13 +152,14 @@ class SshVpnService : VpnService() {
         connectJob?.cancel()
         disconnectJob?.cancel()
         statusCollectJob?.cancel()
-        runCatching { hevTunnelEngine?.stop() }
-        hevTunnelEngine = null
-        closePendingTunFd()
-        runCatching { localDnsProxy?.stop() }
-        localDnsProxy = null
+        // Порядок как в releaseResourcesLocked: супервизор -> туннель -> DNS -> TUN.
         runCatching { supervisor?.close() }
         supervisor = null
+        runCatching { hevTunnelEngine?.stop() }
+        hevTunnelEngine = null
+        runCatching { localDnsProxy?.stop() }
+        localDnsProxy = null
+        closePendingTunFd()
         serviceScope.cancel()
         _connectionStatus.value = ConnectionStatus.DISCONNECTED
         super.onDestroy()
@@ -236,7 +238,10 @@ class SshVpnService : VpnService() {
             ioDispatcher = Dispatchers.IO,
             localSocksHost = SshTunnelManager.DEFAULT_SOCKS_HOST,
             localSocksPort = SshTunnelManager.DEFAULT_SOCKS_PORT,
-            serverRepository = repository
+            serverRepository = repository,
+            // Task 18.1: каждый исходящий TCP-сокет SSH защищаем через VpnService.protect()
+            // в дополнение к addDisallowedApplication — двойная защита от петли маршрутизации.
+            socketProtector = SocketProtector { socket -> this@SshVpnService.protect(socket) }
         )
         val connectionSupervisor = SshConnectionSupervisor(
             tunnel = tunnel,
@@ -432,31 +437,51 @@ class SshVpnService : VpnService() {
         statusCollectJob?.cancel()
         statusCollectJob = null
 
-        // Сначала останавливаем hev-socks5-tunnel, чтобы он перестал читать TUN.
-        val engine = hevTunnelEngine
-        hevTunnelEngine = null
-        if (engine != null) {
-            // stop() синхронно джойнит нативный поток — уводим с Main на IO,
-            // чтобы не блокировать UI/жизненный цикл сервиса.
-            val engineStarted = engine.isStarted
-            withContext(Dispatchers.IO) { runCatching { engine.stop() } }
-            // Если движок успел стартовать, он сам закрыл fd в stop() — не закрываем дважды.
-            if (engineStarted) pendingTunFd = -1
-        }
-        closePendingTunFd()
-
-        val dnsProxy = localDnsProxy
-        localDnsProxy = null
-        if (dnsProxy != null) {
-            runCatching { dnsProxy.stop() }
-        }
-
+        // 1. Task 18.1: СНАЧАЛА останавливаем супервизор SSH, чтобы он не запускал
+        // автоматический реконнект, пока мы выключаем VPN.
         val existingSupervisor = supervisor
         supervisor = null
         if (existingSupervisor != null) {
             withContext(NonCancellable) {
                 runCatching { existingSupervisor.shutdown() }
             }
+        }
+
+        // 2. Останавливаем hev-socks5-tunnel (перестаёт читать TUN), но пока НЕ закрываем TUN fd:
+        // его закроем последним шагом, после остановки DNS-прокси.
+        val engine = hevTunnelEngine
+        hevTunnelEngine = null
+        var engineOwnedTunFd = -1
+        if (engine != null) {
+            // stopTunnelOnly() синхронно джойнит нативный поток — уводим с Main на IO.
+            val engineStarted = engine.isStarted
+            withContext(Dispatchers.IO) { runCatching { engine.stopTunnelOnly() } }
+            if (engineStarted) {
+                // Забираем fd у движка, чтобы закрыть его строго последним шагом.
+                engineOwnedTunFd = engine.takeOwnedTunFd()
+                pendingTunFd = -1
+            }
+        }
+
+        // 3. Останавливаем локальный DNS-прокси (UDP 127.0.0.1:1053).
+        val dnsProxy = localDnsProxy
+        localDnsProxy = null
+        if (dnsProxy != null) {
+            runCatching { dnsProxy.stop() }
+        }
+
+        // 4. TUN закрываем последним: сначала pending fd (если движок не стартовал),
+        // затем fd, который принадлежал hev-socks5-tunnel.
+        closePendingTunFd()
+        if (engineOwnedTunFd >= 0) {
+            runCatching { ParcelFileDescriptor.adoptFd(engineOwnedTunFd).close() }
+                .onFailure { t ->
+                    AppLogger.w(
+                        TAG,
+                        "Не удалось закрыть TUN fd=$engineOwnedTunFd: ${t.javaClass.simpleName}",
+                        t
+                    )
+                }
         }
     }
 

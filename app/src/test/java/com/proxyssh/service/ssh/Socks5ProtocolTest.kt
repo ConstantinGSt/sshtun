@@ -68,6 +68,34 @@ class Socks5ProtocolTest {
     }
 
     @Test
+    fun parsesFwdUdpRequestWithZeroTarget() {
+        // hev-socks5-tunnel при udp: 'tcp' отправляет CMD=0x05 с нулевой целью 0.0.0.0:0.
+        val input = dataInput(0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0)
+        val request = Socks5Protocol.readRequest(input)
+        assertEquals(Socks5Protocol.CMD_FWD_UDP, request.command)
+        assertEquals("0.0.0.0", request.target.host)
+        assertEquals(0, request.target.port)
+    }
+
+    @Test
+    fun readConnectTargetRejectsFwdUdp() {
+        val input = dataInput(0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0)
+        val error = assertThrows(Socks5ProtocolException::class.java) {
+            Socks5Protocol.readConnectTarget(input)
+        }
+        assertEquals(Socks5Protocol.REP_COMMAND_NOT_SUPPORTED, error.replyCode)
+    }
+
+    @Test
+    fun parsesRawAddressHeaderForUdpInTcp() {
+        val target = Socks5Protocol.parseAddressHeader(
+            byteArrayOf(0x01, 127, 0, 0, 1, 0x00, 0x35)
+        )
+        assertEquals("127.0.0.1", target.host)
+        assertEquals(53, target.port)
+    }
+
+    @Test
     fun rejectsUnsupportedCommand() {
         val input = dataInput(0x05, 0x02, 0x00, 0x01, 127, 0, 0, 1, 0, 80)
         val error = assertThrows(Socks5ProtocolException::class.java) {

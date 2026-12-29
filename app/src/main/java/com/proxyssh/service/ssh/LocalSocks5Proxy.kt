@@ -3,6 +3,8 @@ package com.proxyssh.service.ssh
 import com.jcraft.jsch.Channel
 import com.jcraft.jsch.ChannelDirectTCPIP
 import com.jcraft.jsch.Session
+import com.proxyssh.service.dns.DnsTcpFraming
+import com.proxyssh.util.AppLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
@@ -12,10 +14,12 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.DataInputStream
+import java.io.EOFException
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetAddress
@@ -129,8 +133,8 @@ internal class LocalSocks5Proxy(
         Socks5Protocol.writeMethodSelection(output, selectedMethod)
         if (selectedMethod != Socks5Protocol.METHOD_NO_AUTH) return
 
-        val target = try {
-            Socks5Protocol.readConnectTarget(input)
+        val request = try {
+            Socks5Protocol.readRequest(input)
         } catch (e: Socks5ProtocolException) {
             runCatching { Socks5Protocol.writeReply(output, e.replyCode) }
             return
@@ -138,6 +142,25 @@ internal class LocalSocks5Proxy(
             return
         }
 
+        when (request.command) {
+            Socks5Protocol.CMD_FWD_UDP -> {
+                // Расширенная команда hev-socks5-core (UDP-in-TCP): проксируем DNS-датаграммы
+                // через SSH direct-tcpip, чтобы DNS не терялся при TCP-only SOCKS5.
+                Socks5Protocol.writeReply(output, Socks5Protocol.REP_SUCCEEDED)
+                client.soTimeout = 0
+                relayUdpInTcp(client, input, output)
+                return
+            }
+            Socks5Protocol.CMD_CONNECT -> Unit
+            else -> {
+                runCatching {
+                    Socks5Protocol.writeReply(output, Socks5Protocol.REP_COMMAND_NOT_SUPPORTED)
+                }
+                return
+            }
+        }
+
+        val target = request.target
         val channel = openChannel(client, target)
         if (channel == null) {
             runCatching { Socks5Protocol.writeReply(output, Socks5Protocol.REP_CONNECTION_REFUSED) }
@@ -152,6 +175,73 @@ internal class LocalSocks5Proxy(
         } finally {
             activeChannels.remove(channel)
             runCatching { channel.disconnect() }
+        }
+    }
+
+    /**
+     * Обслуживает одно TCP-соединение UDP-in-TCP: читает кадры с UDP-датаграммами
+     * и отправляет DNS-запросы (порт 53) через SSH direct-tcpip в формате DNS-over-TCP.
+     * Остальные UDP-пакеты отбрасываются, т.к. SSH SOCKS5 туннелирует только TCP.
+     */
+    private suspend fun relayUdpInTcp(
+        client: Socket,
+        input: DataInputStream,
+        output: OutputStream
+    ) {
+        AppLogger.i(TAG, "SOCKS5 UDP-in-TCP: подключение принято, DNS будут идти через SSH как DNS-over-TCP")
+        while (currentCoroutineContext().isActive) {
+            val datagram = try {
+                UdpInTcpFraming.readDatagram(input)
+            } catch (_: EOFException) {
+                break
+            } catch (_: Exception) {
+                // Повреждённый кадр или разрыв: закрываем сессию UDP-in-TCP.
+                break
+            }
+            // Проксируем только DNS (UDP/53): остальные UDP-направления через SSH TCP невозможны.
+            if (datagram.target.port != DNS_PORT) continue
+            val response = forwardDnsOverSsh(client, datagram.target, datagram.payload) ?: continue
+            try {
+                UdpInTcpFraming.writeDatagram(output, datagram.addressHeader, response)
+            } catch (_: Exception) {
+                break
+            }
+        }
+    }
+
+    /** Отправляет один DNS-запрос через SSH direct-tcpip как DNS-over-TCP и возвращает ответ. */
+    private fun forwardDnsOverSsh(
+        client: Socket,
+        target: Socks5ConnectTarget,
+        query: ByteArray
+    ): ByteArray? {
+        if (query.size < DnsTcpFraming.MIN_DNS_MESSAGE_SIZE) return null
+        var channel: ChannelDirectTCPIP? = null
+        return try {
+            val opened = session.openChannel("direct-tcpip") as ChannelDirectTCPIP
+            channel = opened
+            opened.setHost(target.host)
+            opened.setPort(target.port)
+            opened.setOrgIPAddress(client.inetAddress?.hostAddress ?: bindHost)
+            opened.setOrgPort(client.port)
+            opened.connect(connectTimeoutMs)
+            if (!opened.isConnected) {
+                null
+            } else {
+                activeChannels.add(opened)
+                val out = opened.outputStream
+                val dnsIn = DataInputStream(opened.inputStream)
+                // Удалённый DNS по TCP ожидает 2-байтовый префикс длины (RFC 1035).
+                DnsTcpFraming.writeFrame(out, query)
+                DnsTcpFraming.readFrame(dnsIn)
+            }
+        } catch (_: Exception) {
+            null
+        } finally {
+            channel?.let { opened ->
+                activeChannels.remove(opened)
+                runCatching { opened.disconnect() }
+            }
         }
     }
 
@@ -227,8 +317,11 @@ internal class LocalSocks5Proxy(
     }
 
     private companion object {
+        const val TAG = "LocalSocks5Proxy"
         const val BACKLOG = 50
         const val HANDSHAKE_TIMEOUT_MS = 10_000
         const val RELAY_BUFFER_SIZE = 16 * 1024
+        // Порт DNS: UDP-датаграммы на него переводим в DNS-over-TCP через SSH.
+        const val DNS_PORT = 53
     }
 }

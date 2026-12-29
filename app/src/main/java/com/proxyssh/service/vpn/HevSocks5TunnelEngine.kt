@@ -78,7 +78,7 @@ internal class HevSocks5TunnelEngine(
                 TAG,
                 "hev-socks5-tunnel: перед TProxyStartService: device=fd://$tunFd, " +
                     "socks5=$socksHost:$socksPort, mtu=$mtu, logLevel=$logLevel, " +
-                    "config=$configPath (udp='udp')"
+                    "config=$configPath (udp='tcp')"
             )
             AppLogger.flushFileLog()
             try {
@@ -122,38 +122,64 @@ internal class HevSocks5TunnelEngine(
 
     /** Останавливает движок и закрывает принадлежавший ему TUN fd; безопасно повторно. */
     fun stop() {
-        synchronized(lock) {
-            if (!started) return
-            started = false
-            AppLogger.i(TAG, "hev-socks5-tunnel: остановка движка, вызов TProxyStopService()")
-            // TProxyStopService синхронно джойнит нативный поток; ошибки не должны ронять сервис.
-            runCatching { TProxyService.TProxyStopService() }
-                .onFailure { t ->
-                    AppLogger.w(
-                        TAG,
-                        "hev-socks5-tunnel: TProxyStopService завершился ошибкой: " +
-                            "${t.javaClass.simpleName}: ${t.message ?: "без сообщения"}",
-                        t
-                    )
-                }
+        stopInternal(closeTunFd = true)
+    }
 
-            // Закрываем TUN fd именно здесь: библиотека при внешнем fd его не закрывает.
-            val fd = ownedTunFd
-            ownedTunFd = -1
-            if (fd >= 0) {
-                runCatching { ParcelFileDescriptor.adoptFd(fd).close() }
+    /**
+     * Останавливает только нативный движок hev-socks5-tunnel, НЕ закрывая TUN fd.
+     * Используется в SshVpnService, чтобы закрыть TUN последним шагом (после DNS-прокси).
+     */
+    fun stopTunnelOnly() {
+        stopInternal(closeTunFd = false)
+    }
+
+    /**
+     * Передаёт вызывающему код владение TUN fd, ранее принадлежавшим движку.
+     * После вызова эта обёртка больше не закроет fd сама (возвращает -1, если fd нет).
+     */
+    fun takeOwnedTunFd(): Int = synchronized(lock) {
+        val fd = ownedTunFd
+        ownedTunFd = -1
+        fd
+    }
+
+    private fun stopInternal(closeTunFd: Boolean) {
+        synchronized(lock) {
+            if (started) {
+                started = false
+                AppLogger.i(TAG, "hev-socks5-tunnel: остановка движка, вызов TProxyStopService()")
+                // TProxyStopService синхронно джойнит нативный поток; ошибки не должны ронять сервис.
+                runCatching { TProxyService.TProxyStopService() }
                     .onFailure { t ->
                         AppLogger.w(
                             TAG,
-                            "hev-socks5-tunnel: не удалось закрыть TUN fd=$fd: " +
+                            "hev-socks5-tunnel: TProxyStopService завершился ошибкой: " +
                                 "${t.javaClass.simpleName}: ${t.message ?: "без сообщения"}",
                             t
                         )
                     }
             }
+            // Закрываем TUN fd только по явному запросу: библиотека при внешнем fd его не закрывает.
+            if (closeTunFd) closeOwnedTunFdLocked()
             // Удаляем временный конфиг из cacheDir, чтобы не оставлять лишних файлов.
             runCatching { configFile.delete() }
             AppLogger.flushFileLog()
+        }
+    }
+
+    private fun closeOwnedTunFdLocked() {
+        val fd = ownedTunFd
+        ownedTunFd = -1
+        if (fd >= 0) {
+            runCatching { ParcelFileDescriptor.adoptFd(fd).close() }
+                .onFailure { t ->
+                    AppLogger.w(
+                        TAG,
+                        "hev-socks5-tunnel: не удалось закрыть TUN fd=$fd: " +
+                            "${t.javaClass.simpleName}: ${t.message ?: "без сообщения"}",
+                        t
+                    )
+                }
         }
     }
 
@@ -175,8 +201,12 @@ internal class HevSocks5TunnelEngine(
         private val ALLOWED_LOG_LEVELS = setOf("debug", "info", "warn", "error")
 
         /**
-         * Формирует YAML-конфиг по требованиям Task 17.2:
-         * socks5 на 127.0.0.1:10808 с UDP-релеем, MTU 1500 и log-level warn.
+         * Формирует YAML-конфиг hev-socks5-tunnel.
+         *
+         * Task 18.1: SSH SOCKS5 (JSch) поддерживает только TCP, поэтому режим 'udp'
+         * (UDP ASSOCIATE) приводил к потере DNS. Режим 'tcp' включает UDP-in-TCP:
+         * hev-socks5-tunnel сам оборачивает UDP/DNS-датаграммы в TCP-кадры к локальному
+         * SOCKS5-прокси, а тот отправляет DNS через SSH как DNS-over-TCP.
          */
         fun buildConfigYaml(
             mtu: Int,
@@ -187,8 +217,7 @@ internal class HevSocks5TunnelEngine(
             appendLine("socks5:")
             appendLine("  address: $socksHost")
             appendLine("  port: $socksPort")
-            // UDP-режим 'udp' сохраняет DNS-over-TCP/UDP через SOCKS5-релей SSH-туннеля.
-            appendLine("  udp: 'udp'")
+            appendLine("  udp: 'tcp'")
             appendLine("tunnel:")
             appendLine("  mtu: $mtu")
             appendLine("misc:")

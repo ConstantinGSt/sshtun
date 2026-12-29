@@ -1,5 +1,6 @@
 package com.proxyssh.service.ssh
 
+import java.io.ByteArrayInputStream
 import java.io.DataInputStream
 import java.io.OutputStream
 import java.net.InetAddress
@@ -10,6 +11,12 @@ internal data class Socks5ConnectTarget(
     val port: Int
 )
 
+/** Разобранный SOCKS5-запрос: команда и цель (для FWD UDP цель может быть нулевой). */
+internal data class Socks5Request(
+    val command: Int,
+    val target: Socks5ConnectTarget
+)
+
 /** Ошибка SOCKS5-протокола с кодом ответа, который нужно вернуть клиенту. */
 internal class Socks5ProtocolException(
     val replyCode: Int,
@@ -18,8 +25,8 @@ internal class Socks5ProtocolException(
 
 /**
  * Минимальный разбор/формирование бинарных сообщений SOCKS5 (RFC 1928).
- * Поддерживается только метод NO AUTH (0x00) и команда CONNECT (0x01),
- * так как прокси слушает исключительно loopback и используется tun2socks.
+ * Поддерживается только метод NO AUTH (0x00), команда CONNECT (0x01)
+ * и расширенная команда FWD UDP (0x05) из hev-socks5-core (UDP-in-TCP).
  */
 internal object Socks5Protocol {
     const val VERSION = 0x05
@@ -27,6 +34,7 @@ internal object Socks5Protocol {
     const val METHOD_NO_ACCEPTABLE = 0xFF
 
     const val CMD_CONNECT = 0x01
+    const val CMD_FWD_UDP = 0x05
     const val ATYP_IPV4 = 0x01
     const val ATYP_DOMAIN = 0x03
     const val ATYP_IPV6 = 0x04
@@ -62,19 +70,20 @@ internal object Socks5Protocol {
     }
 
     /**
-     * Читает CONNECT-запрос и возвращает цель.
-     * При неподдерживаемых параметрах бросает [Socks5ProtocolException] с кодом ответа.
+     * Читает SOCKS5-запрос и возвращает команду и цель.
+     * Поддерживаются CONNECT (0x01) и FWD UDP (0x05, UDP-in-TCP из hev-socks5-core).
+     * Для FWD UDP цель может быть 0.0.0.0:0 — реальные адреса приходят в каждом кадре датаграммы.
      */
-    fun readConnectTarget(input: DataInputStream): Socks5ConnectTarget {
+    fun readRequest(input: DataInputStream): Socks5Request {
         val version = input.read()
         if (version != VERSION) {
             throw Socks5ProtocolException(REP_GENERAL_FAILURE, "Неподдерживаемая версия SOCKS")
         }
         val command = input.read()
-        if (command != CMD_CONNECT) {
+        if (command != CMD_CONNECT && command != CMD_FWD_UDP) {
             throw Socks5ProtocolException(
                 REP_COMMAND_NOT_SUPPORTED,
-                "Поддерживается только команда CONNECT"
+                "Поддерживаются только команды CONNECT и FWD UDP"
             )
         }
         val reserved = input.read()
@@ -82,6 +91,45 @@ internal object Socks5Protocol {
             throw Socks5ProtocolException(REP_GENERAL_FAILURE, "Некорректный зарезервированный байт")
         }
 
+        // Для FWD UDP начальный DST.ADDR/PORT может быть нулевым (0.0.0.0:0).
+        val target = readTarget(input, allowZeroPort = command == CMD_FWD_UDP)
+        return Socks5Request(command = command, target = target)
+    }
+
+    /**
+     * Читает CONNECT-запрос и возвращает цель.
+     * При неподдерживаемых параметрах бросает [Socks5ProtocolException] с кодом ответа.
+     */
+    fun readConnectTarget(input: DataInputStream): Socks5ConnectTarget {
+        val request = readRequest(input)
+        if (request.command != CMD_CONNECT) {
+            throw Socks5ProtocolException(
+                REP_COMMAND_NOT_SUPPORTED,
+                "Поддерживается только команда CONNECT"
+            )
+        }
+        return request.target
+    }
+
+    /**
+     * Разбирает сырой заголовок адреса из UDP-in-TCP кадра: ATYP + DST.ADDR + DST.PORT.
+     * Должен занимать весь массив, иначе это признак повреждённого кадра.
+     */
+    fun parseAddressHeader(addressHeader: ByteArray): Socks5ConnectTarget {
+        val input = DataInputStream(ByteArrayInputStream(addressHeader))
+        val target = try {
+            readTarget(input, allowZeroPort = false)
+        } catch (e: Socks5ProtocolException) {
+            throw IllegalArgumentException("Некорректный адресный заголовок UDP-in-TCP: ${e.message}", e)
+        }
+        if (input.available() != 0) {
+            throw IllegalArgumentException("Лишние байты в адресном заголовке UDP-in-TCP")
+        }
+        return target
+    }
+
+    /** Читает ATYP + адрес + порт из потока. */
+    private fun readTarget(input: DataInputStream, allowZeroPort: Boolean): Socks5ConnectTarget {
         val addressType = input.read()
         val host = when (addressType) {
             ATYP_IPV4 -> readIpAddress(input, 4)
@@ -93,7 +141,8 @@ internal object Socks5Protocol {
             )
         }
         val port = input.readUnsignedShort()
-        if (port !in 1..65535) {
+        // Для CONNECT и реальных датаграмм порт 0 недопустим; для FWD UDP-запроса допускаем 0.
+        if (!allowZeroPort && port == 0) {
             throw Socks5ProtocolException(REP_GENERAL_FAILURE, "Некорректный порт назначения")
         }
         return Socks5ConnectTarget(host = host, port = port)

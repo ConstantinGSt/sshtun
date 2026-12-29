@@ -47,7 +47,9 @@ class SshTunnelManager(
     val localSocksHost: String = DEFAULT_SOCKS_HOST,
     val localSocksPort: Int = DEFAULT_SOCKS_PORT,
     private val connectTimeoutMs: Int = DEFAULT_CONNECT_TIMEOUT_MS,
-    private val serverRepository: ServerRepository? = null
+    private val serverRepository: ServerRepository? = null,
+    // Task 18.1: защита исходящего SSH-сокета через VpnService.protect (двойная защита от петли).
+    private val socketProtector: SocketProtector? = null
 ) : SshTunnel {
     init {
         // Прокси должен быть доступен только с loopback, иначе туннель откроется наружу.
@@ -234,6 +236,10 @@ class SshTunnelManager(
 
             val newSession = jsch.getSession(username, host, profile.port)
             createdSession = newSession
+
+            // Task 18.1: кастомная SocketFactory защищает каждый исходящий TCP-сокет SSH
+            // через protect(socket) до подключения — защита от петли маршрутизации VPN.
+            newSession.setSocketFactory(ProtectingSocketFactory(connectTimeoutMs, socketProtector))
 
             // ВАЖНО (security): полноценной проверки host key пока нет, поэтому StrictHostKeyChecking
             // отключён ради работоспособности на Android. Это оставляет риск MITM; позже нужен
