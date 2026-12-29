@@ -4,7 +4,6 @@
 
 **sshtun** is a minimalistic Open Source Android client for creating a secure SSH tunnel (SOCKS5 over SSH + tun2socks) to **your own VPS server** with split tunneling (Split Tunneling / GeoIP) support.
 
-> Neutral technical positioning: this project is a general-purpose SSH tunneling client for secure access to your own infrastructure. It is intended to be used in compliance with applicable laws and your server provider's terms.
 
 ## Key facts
 
