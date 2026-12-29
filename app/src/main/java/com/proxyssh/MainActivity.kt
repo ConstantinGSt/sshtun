@@ -118,10 +118,6 @@ class MainActivity : ComponentActivity() {
                         val settingsState by settingsViewModel.uiState.collectAsState()
                         SettingsScreen(
                             state = settingsState,
-                            currentLanguage = appLanguage,
-                            onLanguageSelected = { selected ->
-                                LanguageManager.setLanguage(applicationContext, selected)
-                            },
                             onBack = { showSettings = false },
                             onSaveProfile = settingsViewModel::saveProfile,
                             onDeleteProfile = settingsViewModel::deleteProfile,
