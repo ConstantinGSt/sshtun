@@ -21,6 +21,8 @@ import com.proxyssh.domain.models.ServerSecret
 import com.proxyssh.domain.repository.ServerRepository
 import com.proxyssh.service.dns.LocalDnsProxy
 import com.proxyssh.service.network.AndroidNetworkMonitor
+import com.proxyssh.service.network.TunnelDiagnostics
+import com.proxyssh.service.network.TunnelDiagnosticsState
 import com.proxyssh.service.ssh.SocketProtector
 import com.proxyssh.service.ssh.SshConnectionSupervisor
 import com.proxyssh.service.ssh.SshTunnelManager
@@ -75,6 +77,8 @@ class SshVpnService : VpnService() {
     private var connectJob: Job? = null
     private var disconnectJob: Job? = null
     private var statusCollectJob: Job? = null
+    // Task 18.2: фоновая автодиагностика связи после поднятия VPN.
+    private var diagnosticsJob: Job? = null
     private var supervisor: SshConnectionSupervisor? = null
     private var localDnsProxy: LocalDnsProxy? = null
     private var hevTunnelEngine: HevSocks5TunnelEngine? = null
@@ -152,6 +156,10 @@ class SshVpnService : VpnService() {
         connectJob?.cancel()
         disconnectJob?.cancel()
         statusCollectJob?.cancel()
+        diagnosticsJob?.cancel()
+        diagnosticsJob = null
+        // Сбрасываем результат диагностики, чтобы UI не показывал данные старой сессии.
+        TunnelDiagnosticsState.reset()
         // Порядок как в releaseResourcesLocked: супервизор -> туннель -> DNS -> TUN.
         runCatching { supervisor?.close() }
         supervisor = null
@@ -317,6 +325,14 @@ class SshVpnService : VpnService() {
             }
         }
         AppLogger.i(TAG, "Подключение завершено: VPN активен")
+
+        // Task 18.2: автоматическая диагностика связи сразу после поднятия VPN.
+        // Запускаем отдельной корутиной, чтобы не задерживать завершение подключения.
+        diagnosticsJob?.cancel()
+        diagnosticsJob = serviceScope.launch {
+            AppLogger.i(TAG, "Автозапуск диагностики связи после поднятия VPN")
+            TunnelDiagnosticsState.run(TunnelDiagnostics.forAndroid(applicationContext))
+        }
     }
 
     /**
@@ -434,6 +450,11 @@ class SshVpnService : VpnService() {
 
     /** Освобождает все сетевые ресурсы; вызывается под lifecycleMutex. */
     private suspend fun releaseResourcesLocked() {
+        // Task 18.2: отменяем диагностику и сбрасываем её результат при переподключении/отключении.
+        diagnosticsJob?.cancel()
+        diagnosticsJob = null
+        TunnelDiagnosticsState.reset()
+
         statusCollectJob?.cancel()
         statusCollectJob = null
 

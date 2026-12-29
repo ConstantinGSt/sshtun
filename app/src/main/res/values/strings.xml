@@ -74,4 +74,7 @@
     <string name="main_log_title">Логи подключения</string>
     <string name="main_log_empty">Логов пока нет</string>
     <string name="main_log_copied">Лог скопирован</string>
+    <!-- Диагностика связи (Task 18.2). -->
+    <string name="main_run_diagnostics">Тест связи (Ping)</string>
+    <string name="main_diagnostics_running">Проверка связи…</string>
 </resources>

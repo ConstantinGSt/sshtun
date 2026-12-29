@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -21,6 +22,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -79,6 +81,7 @@ fun MainScreen(
     onToggleConnection: () -> Unit,
     onSettingsClick: () -> Unit,
     onClearLog: () -> Unit = {},
+    onRunDiagnostics: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     // Подписываемся на in-memory буфер логов AppLogger (Task 9.1/9.3).
@@ -108,6 +111,42 @@ fun MainScreen(
                 enabled = state.selectedProfile != null || state.connectionStatus != ConnectionStatus.DISCONNECTED,
                 onClick = onToggleConnection
             )
+            Spacer(modifier = Modifier.height(12.dp))
+
+            // Task 18.2: ручная диагностика связи через туннель (Ping/HTTPS + DNS/сеть).
+            Button(
+                onClick = onRunDiagnostics,
+                enabled = !state.diagnosticsInProgress,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                if (state.diagnosticsInProgress) {
+                    CircularProgressIndicator(
+                        color = MaterialTheme.colorScheme.onPrimary,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(text = stringResource(R.string.main_diagnostics_running))
+                } else {
+                    Text(text = stringResource(R.string.main_run_diagnostics))
+                }
+            }
+            val diagnosticsSummary = state.diagnosticsSummary
+            if (!diagnosticsSummary.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = diagnosticsSummary,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = when (state.diagnosticsSuccess) {
+                        true -> MaterialTheme.colorScheme.primary
+                        false -> MaterialTheme.colorScheme.error
+                        null -> MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
             Spacer(modifier = Modifier.height(12.dp))
 
             // Task 9.3: компактное окно логов прямо под кнопкой Подключить/Отключить.
@@ -479,11 +518,14 @@ private fun MainScreenPreview() {
                 profiles = listOf(profile),
                 selectedProfile = profile,
                 connectionStatus = ConnectionStatus.CONNECTED,
-                elapsedSeconds = 3725L
+                elapsedSeconds = 3725L,
+                diagnosticsSummary = "Задержка: 135 мс • Интернет работает",
+                diagnosticsSuccess = true
             ),
             onProfileSelected = {},
             onToggleConnection = {},
-            onSettingsClick = {}
+            onSettingsClick = {},
+            onRunDiagnostics = {}
         )
     }
 }

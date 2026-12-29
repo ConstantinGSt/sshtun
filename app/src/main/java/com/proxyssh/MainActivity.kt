@@ -110,7 +110,9 @@ class MainActivity : ComponentActivity() {
                         onClearLog = {
                             AppLogger.clear()
                             AppLogger.i("MainActivity", "Лог очищен пользователем")
-                        }
+                        },
+                        // Task 18.2: ручной запуск диагностики связи через туннель.
+                        onRunDiagnostics = viewModel::runDiagnostics
                     )
                 }
             }
