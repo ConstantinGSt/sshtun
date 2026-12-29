@@ -1,246 +1,114 @@
 # ProxySSH
 
-Нативное Android-приложение в стиле Hiddify: поднимает системный `VpnService`,
-прокидывает весь трафик устройства через SSH-туннель (JSch + Dynamic Port
-Forwarding / SOCKS5 + `tun2socks`) и применяет правила GeoIP-маршрутизации
-(исключение подсетей `RU` и `IR`).
+**English** | [Русский](README_RU.md)
 
-## Содержание
+**ProxySSH** is a minimalistic Open Source Android client for creating a secure SSH tunnel (SOCKS5 over SSH + tun2socks) to **your own VPS server** with split tunneling (Split Tunneling / GeoIP) support.
 
-- [Возможности](#возможности)
-- [Архитектура](#архитектура)
-  - [Стек технологий](#стек-технологий)
-  - [Слои и структура пакетов](#слои-и-структура-пакетов)
-  - [Сетевой конвейер](#сетевой-конвейер)
-  - [Компоненты](#компоненты)
-- [Безопасность](#безопасность)
-- [Сборка APK](#сборка-apk)
-- [Тесты](#тесты)
-- [Структура проекта](#структура-проекта)
-- [Дисклеймер](#дисклеймер)
+> Neutral technical positioning: this project is a general-purpose SSH tunneling client for secure access to your own infrastructure. It is intended to be used in compliance with applicable laws and your server provider's terms.
 
-## Возможности
+## Key facts
 
-- Профиль сервера: название, адрес (`IPv4`, `IPv6` или домен), порт (1–65535),
-  логин, тип аутентификации (**Пароль** / **Приватный SSH-ключ** + passphrase).
-- Авторизация по паролю или по приватному ключу, переданному в JSch только из
-  памяти (`jsch.addIdentity("key", privateKeyBytes, null, passphraseBytes)`) —
-  расшифрованный ключ никогда не записывается на диск.
-- Блокировка секрета (`isLocked = true`) после первого успешного подключения;
-  в UI залоченные секреты показываются только маской `•••••••• (Зашифровано)`,
-  доступны только перезапись новым значением или удаление профиля.
-- Все сетевые операции выполняются строго на `Dispatchers.IO`.
-- Анти-утечка DNS: локальный DNS-прокси (`127.0.0.1:1053`) принимает DNS-запросы
-  по UDP и отправляет их как **DNS-over-TCP** (2-байтовый префикс длины + payload)
-  строго внутри SSH-туннеля (через SOCKS5) к публичному DNS (`1.1.1.1:53`).
-- GeoIP Bypass: трафик на IP-адреса `RU` и `IR` не попадает в VPN-туннель
-  (идёт напрямую через физический интерфейс).
-- Устойчивость к обрывам: Keep-Alive SSH-сессии (`ServerAliveInterval = 5000`,
-  `ServerAliveCountMax = 2`), обратный вызов при смене сети/потере связи
-  (экспоненциальный backoff: 1с, 2с, 4с, ..., потолок 30с) с сохранением
-  поднятого `VpnService` (Kill-Switch).
-- VPN-сервис работает в режиме `ForegroundService` с постоянным уведомлением
-  и кнопкой «Отключить».
+- **No built-in servers.** The app does not ship with any servers, accounts, or third-party endpoints. You configure your own SSH server.
+- **No telemetry / no analytics.** The project contains no telemetry, ads, analytics, or crash-reporting SDKs. See the audit report: [`SECURITY_AUDIT.md`](SECURITY_AUDIT.md).
+- **Tunnel-only SSH mode (like `ssh -N`).** The app uses only the SSH `direct-tcpip` channel for TCP port forwarding. It does **not** open `exec`, `shell`, `sftp`, or `subsystem` channels and cannot run commands or transfer files on the server.
+- **Split tunneling (GeoIP).** Routes are calculated so that traffic to selected excluded regions (RU/IR CIDR lists) goes directly, while other traffic goes through the SSH tunnel.
+- **DNS leak protection.** DNS requests from the TUN interface are proxied locally and forwarded as TCP DNS through the SSH SOCKS5 tunnel (no direct UDP DNS to the local provider).
 
-## Архитектура
+## How it works (architecture)
 
-### Стек технологий
+1. **SSH connection** (`SshTunnelManager`, JSch/mwiede fork) connects to the user-configured `host:port` using password or private key auth.
+2. A local **SOCKS5** endpoint is exposed on `127.0.0.1:10808` (localhost only).
+3. **LocalDnsProxy** listens on `127.0.0.1:1053` and forwards DNS-over-TCP via the local SOCKS5 tunnel to `1.1.1.1:53`.
+4. **Android VpnService** (`SshVpnService`) creates a TUN interface, excludes the app's own package (`addDisallowedApplication`) to prevent routing loops, and applies split-tunnel routes.
+5. **hev-socks5-tunnel** (`tun2socks`) forwards TUN packets to the local SOCKS5 proxy.
+6. **TunnelDiagnostics** can optionally perform a connectivity check through the local SOCKS5 proxy (`https://www.google.com/generate_204`) after connect / on user request.
 
-| Технология | Версия / назначение |
-|---|---|
-| Kotlin | 2.0.21 (100% кода) |
-| Jetpack Compose + Material 3 | BOM 2024.10.01 |
-| AGP / Gradle | 8.6.1 / 8.9 (wrapper) |
-| Kotlin plugins (Compose, KSP) | Kotlin 2.0.21 / KSP 2.0.21-1.0.28 |
-| Room (runtime + KSP compiler) | 2.6.1 |
-| AndroidX Security Crypto | 1.1.0 (Keystore, AES-256-GCM) |
-| SSH-клиент | `com.github.mwiede:jsch` 0.2.21 (Ed25519, ECDSA, RSA) |
-| tun2socks (JNI/AAR) | `hev-socks5-tunnel` 2.21.0 (локальный AAR, `arm64-v8a` + `armeabi-v7a`) |
-| GeoIP (ридер .mmdb) | `com.maxmind.db:maxmind-db` 2.1.0 |
+## Security model (what the app can and cannot do)
 
-Минимальная версия API — 26, целевая/compile SDK — 35.
+- Can: establish an SSH connection to your server and forward TCP traffic through a local SOCKS5 tunnel.
+- Cannot: execute remote commands, open an interactive shell, use SFTP/SCP, or manage files on the server (no `exec`/`shell`/`sftp`/`subsystem` channels in code; covered by a unit test).
+- Stores secrets (password/private key/passphrase) in an isolated vault (`SecretVaultManager`) backed by Android Keystore / AES-GCM; secrets are not written to logs.
+- Exports/imports profiles as JSON only when the user explicitly requests it; exported files may contain secrets and must be handled carefully.
 
-### Слои и структура пакетов
+## VPS hardening guide: isolated tunnel-only user
 
-Архитектура MVVM + Clean Architecture (слои `domain`, `data`, `service`, `ui`).
-
-```
-app/src/main/java/com/proxyssh/
-├── MainActivity.kt
-├── domain/          # модели, интерфейсы репозитория, валидатор
-│   ├── models/      # ServerProfile, ServerSecret, AuthType, ConnectionStatus
-│   ├── repository/  # ServerRepository (интерфейс)
-│   └── validation/  # HostValidator (IPv4/IPv6/Domain + порт)
-├── data/            # реализации слоёв domain
-│   ├── db/          # ProxySshDatabase, ServerProfileEntity, ServerProfileDao (Room)
-│   ├── crypto/      # SecretVaultManager (интерфейс) + AndroidKeystoreSecretVaultManager, AesGcmVaultCipher
-│   ├── geoip/       # IpPrefix, IpRouteCalculator, GeoIpRouter (RU/IR), IpAddressCodec
-│   └── repository/  # RoomServerRepository (Room + SecretVaultManager)
-├── service/         # сетевые компоненты
-│   ├── ssh/        # SshTunnelManager, SshTunnel, LocalSocks5Proxy, Socks5Protocol, SshConnectionSupervisor, ReconnectBackoff
-│   ├── dns/        # LocalDnsProxy, DnsTcpFraming, Socks5ClientProtocol
-│   ├── network/    # NetworkMonitor, AndroidNetworkMonitor (ConnectivityManager)
-│   └── vpn/        # SshVpnService (VpnService), HevSocks5TunnelEngine (JNI)
-└── ui/             # MainActivity-экран, MainViewModel, SettingsScreen, SettingsViewModel, theme
-```
-
-Секреты (пароль, приватный ключ, passphrase) не хранятся в БД и не попадают в
-доменные модели: они передаются через `SecretVaultManager` и используются только
-во время подключения.
-
-### Сетевой конвейер
-
-```
-Трафик приложения (кроме своего пакета)
-        │
-        ▼
-SshVpnService (VpnService, ForegroundService)
-  - VpnService.Builder: маршруты из GeoIpRouter (весь мир, кроме RU/IR),
-    публичный DNS 1.1.1.1, виртуальные адреса в TUN
-  - builder.addDisallowedApplication(packageName) — защита от петли
-  - establish() → дескриптор TUN
-        │
-        ▼
-HevSocks5TunnelEngine (JNI, hev-socks5-tunnel): пакеты из TUN-дескриптора
-        │  перенаправляет TCP/UDP в
-        ▼
-LocalSocks5Proxy (SOCKS5, 127.0.0.1:10808, только loopback)
-        │  туннелирует TCP через SSH-сессию (JSch)
-        ▼
-SshTunnelManager (SSH-сервер по профилю, keep-alive 5с/2)
-        ▼
-SSH-сервер (профиль: IPv4/IPv6/Domain, порт 1–65535)
-
-DNS (UDP 53 от приложений внутри VPN):
-        ▼
-LocalDnsProxy (UDP 127.0.0.1:1053)
-  каждому DNS-запросу: DNS-over-TCP (2-байтовый префикс длины + payload)
-        ▼
-LocalSocks5Proxy → SSH-туннель → 1.1.1.1:53 (TCP)
-        ▼
-ответ возвращается клиенту по UDP 127.0.0.1:1053
-```
-
-Порты по умолчанию:
-
-| Адрес | Порт | Назначение |
-|---|---|---|
-| `127.0.0.1` / `::1` (loopback) | TCP 10808 | Локальный SOCKS5-прокси (для tun2socks и DNS) |
-| `127.0.0.1` (loopback) | UDP 1053 | Локальный DNS-прокси |
-| `1.1.1.1` | 53 | Upstream DNS (только внутри SSH-туннеля, по TCP) |
-| профиля сервера | 1–65535 | SSH (подключение) |
-
-Маршруты GeoIP (`GeoIpRouter`): из `0.0.0.0/0` и `::/0` вычитаются подсети
-`RU` и `IR` (списки `assets/geoip/ru.cidr` и `assets/geoip/ir.cidr`), т.е.
-подсети России и Ирана не попадают в маршруты TUN и их трафик идёт напрямую.
-
-### Компоненты
-
-- **`SshTunnelManager`** (`service/ssh`): управление SSH-сессией JSch
-  (пароль или приватный ключ из памяти), поднятие локального SOCKS5-прокси
-  `127.0.0.1:10808`, keep-alive
-  (`setServerAliveInterval(5000)`, `setServerAliveCountMax(2)`).
-- **`LocalSocks5Proxy` / `Socks5Protocol`** (`service/ssh`): реализация
-  SOCKS5-протокола на loopback.
-- **`SshConnectionSupervisor`** (`service/ssh`): первичное подключение,
-  подписки на состояние сессии и реакцию на события сети; переподключение с
-  backoff (`ReconnectBackoff`: 1с, 2с, 4с, …, потолок 30с).
-- **`LocalDnsProxy`** (`service/dns`): слушает UDP `127.0.0.1:1053`, оборачивает
-  каждый DNS-пакет в DNS-over-TCP и отправляет через SOCKS5 на `1.1.1.1:53`.
-- **`DnsTcpFraming`** (`service/dns`): 2-байтовый префикс длины + payload.
-- **`HevSocks5TunnelEngine`** (`service/vpn`): JNI-обёртка над нативным движком
-  `hev-socks5-tunnel` (локальный AAR); генерирует YAML-конфиг в `cacheDir`,
-  запускает `TProxyService.TProxyStartService(config, tunFd)` и перенаправляет
-  пакеты из дескриптора TUN в локальный SOCKS5 (`127.0.0.1:10808`).
-- **`SshVpnService`** (`service/vpn`): наследник `android.net.VpnService`;
-  настраивает `VpnService.Builder`, связывает TUN, локальный SOCKS5 и
-  локальный DNS-прокси; ForegroundService с уведомлением и кнопкой
-  «Отключить».
-- **`GeoIpRouter`** (`data/geoip`): загрузка CIDR-списков `RU`/`IR` из assets
-  и вычисление разрешённых маршрутов (`GeoIpRoutePlan`).
-- **`SecretVaultManager` + `AndroidKeystoreSecretVaultManager`**
-  (`data/crypto`): изолированное хранилище секретов (интерфейс позволяет
-  заменить реализацию на кастомное мульти-алгоритмическое шифрование с
-  динамической солью).
-- **`RoomServerRepository`** (`data/repository`): связка метаданных профилей
-  (Room) и секретов (SecretVaultManager).
-- **`NetworkMonitor` / `AndroidNetworkMonitor`** (`service/network`): отслеживание
-  активной сети и потери связи через `ConnectivityManager`.
-
-## Безопасность
-
-- Секреты блокируются (`isLocked = true`) после первого успешного
-  подключения; в UI они отображаются только маской `•••••••• (Зашифровано)`,
-  без кнопки «показать».
-- Приватный ключ загружается в JSch только из памяти; расшифрованный ключ
-  нигде не хранится и не попадает в логи.
-- Собственный пакет приложения исключается из VPN-маршрутов
-  (`addDisallowedApplication(packageName)`), чтобы исходящие SSH-соединения
-  и tun2socks шли напрямую в интернет, а не через TUN (защита от петли).
-- Никакие секреты, логины, пароли, приватные ключи и реальные IP серверов
-  не хардкодятся в коде и тестах, а также не попадают в логи.
-
-## Сборка APK
-
-Хост не содержит JDK и Android SDK, поэтому все команды Gradle выполняются
-**только внутри Docker-контейнера** с образом `ssh-vpn-android-builder:latest`.
-
-1. Создать образ (один раз):
-
-   ```bash
-   docker build -t ssh-vpn-android-builder:latest .
-   ```
-
-2. Запустить сборку и тесты (с монтированием проекта и кэша Gradle):
-
-   ```bash
-   docker run --rm -v "$(pwd):/workspace" -v "gradle-cache:/root/.gradle" -w /workspace ssh-vpn-android-builder:latest ./gradlew testDebugUnitTest assembleDebug
-   ```
-
-3. Собрать только APK (путь вывода: `app/build/outputs/apk/debug/`):
-
-   ```bash
-   docker run --rm -v "$(pwd):/workspace" -v "gradle-cache:/root/.gradle" -w /workspace ssh-vpn-android-builder:latest ./gradlew assembleDebug
-   ```
-
-Альтернативно, если на машине есть JDK 17 и Android SDK (cmdline-tools),
-сборка выполняется штатными командами `./gradlew testDebugUnitTest assembleDebug`.
-
-## Тесты
-
-Юнит-тесты (JUnit) находятся в `app/src/test/java/com/proxyssh/`:
-
-- `domain/validation/HostValidatorTest` — валидация IPv4/IPv6/Domain и порт.
-- `data/geoip/IpPrefixTest`, `IpRouteCalculatorTest`, `GeoIpRouterTest` — парсинг
-  CIDR, вычитание подсетей `RU`/`IR` из глобальных маршрутов.
-- `data/crypto/AesGcmVaultCipherTest`, `domain/models/ServerSecretTest` — шифрование
-  и сериализация секретов.
-- `service/dns/DnsTcpFramingTest`, `LocalDnsProxyTest`, `Socks5ClientProtocolTest` —
-  DNS-over-TCP и SOCKS5-клиент.
-- `service/ssh/ReconnectBackoffTest`, `Socks5ProtocolTest`, `SshConnectionSupervisorTest`,
-  `SshTunnelManagerTest` — backoff, протоколы, управление SSH-сессией.
-
-Запуск всех тестов и сборки:
+Create a dedicated SSH user that can only forward TCP traffic (no shell, no commands). Run on your VPS as root/admin:
 
 ```bash
-docker run --rm -v "$(pwd):/workspace" -v "gradle-cache:/root/.gradle" -w /workspace ssh-vpn-android-builder:latest ./gradlew testDebugUnitTest assembleDebug
+# Create a dedicated user with no interactive shell
+sudo useradd -m -s /usr/sbin/nologin vpntunnel
+
+# Prepare authorized_keys
+sudo mkdir -p /home/vpntunnel/.ssh
+sudo chmod 700 /home/vpntunnel/.ssh
+# Put your PUBLIC key into this file (one line)
+sudo nano /home/vpntunnel/.ssh/authorized_keys
+sudo chmod 600 /home/vpntunnel/.ssh/authorized_keys
+sudo chown -R vpntunnel:vpntunnel /home/vpntunnel/.ssh
 ```
 
-## Структура проекта
+Add a restriction block to `/etc/ssh/sshd_config` (at the end of the file):
 
-Подробная структура каталогов описана в [Архитектуре](#архитектура).
+```sshdconfig
+Match User vpntunnel
+    AllowTcpForwarding yes
+    X11Forwarding no
+    AllowAgentForwarding no
+    PermitTunnel no
+    PermitTTY no
+    ForceCommand /bin/false
+```
 
-## Дисклеймер
+Then reload SSH and verify:
 
-Это приложение с открытым исходным кодом, предназначенное для публикации в
-открытом репозитории GitHub. Распространение:
+```bash
+sudo sshd -t && sudo systemctl reload ssh
+# Should fail to open a shell (expected):
+ssh vpntunnel@YOUR_SERVER
+```
 
-- В коде и тестах **не должно** присутствовать реальные IP-адреса серверов,
-  логины, пароли и приватные ключи — используйте только синтетические значения.
-- Приложение создаёт VPN-туннель и перенаправляет весь трафик устройства через
-  SSH. Пользователь сам отвечает за соблюдение местного законодательства
-  об использовании VPN.
-- Функциональность требует Android 8.0+ (VPN Service, ForegroundService,
-  specialUse-уведомление). Требуется устройство с поддержкой `VpnService`.
-- Приложение предоставляется «как есть», без гарантий работоспособности;
-  обратная связь и исправления приветствуются через issues.
+Security notes:
+- Use an Ed25519 key (recommended) and protect it with a passphrase.
+- Keep your VPS updated and restrict SSH access (firewall, fail2ban, key-only auth).
+- The app protects against routing loops by excluding its own UID/package from VPN routing, but server-side user isolation is still required.
+
+## Build (Docker-only)
+
+This repository is built with Docker (no host JDK/Android SDK required).
+
+```bash
+# Build the builder image (once)
+docker build -t ssh-vpn-android-builder:latest .
+
+# Run tests + debug build
+docker run --rm -v "$(pwd):/workspace" -v "gradle-cache:/root/.gradle" \
+  -w /workspace ssh-vpn-android-builder:latest \
+  ./gradlew testDebugUnitTest assembleDebug
+
+# Build signed release APK (requires local release.jks + keystore.properties, both gitignored)
+docker run --rm -v "$(pwd):/workspace" -v "gradle-cache:/root/.gradle" \
+  -w /workspace ssh-vpn-android-builder:latest \
+  ./gradlew testDebugUnitTest assembleDebug assembleRelease
+```
+
+The release APK is produced at `app/build/outputs/apk/release/app-release.apk`.
+
+## Tech stack
+
+- Kotlin, Jetpack Compose (Material 3), MVVM + Repository
+- Room (profiles), Android Keystore / `security-crypto` (secrets)
+- JSch (`com.github.mwiede:jsch`) for SSH + local SOCKS5 forwarding
+- `hev-socks5-tunnel` for tun2socks
+- Offline GeoIP/CIDR split-tunnel routing
+
+## Privacy & network transparency
+
+The full list of network connections initiated by the app and the source-code audit are documented in [`SECURITY_AUDIT.md`](SECURITY_AUDIT.md).
+
+## GitHub Topics
+
+`android`, `kotlin`, `jetpack-compose`, `ssh-tunnel`, `socks5`, `tun2socks`, `split-tunneling`, `geoip`, `self-hosted`, `vpn-client`
+
+## License
+
+This project is distributed under the license specified in the repository (add a `LICENSE` file before publishing if needed).

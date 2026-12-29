@@ -35,8 +35,9 @@ android {
         // вроде Hotwav Cyber 13 Pro. Альтернатива — оставить targetSdk 34 и добавить
         // условные манифесты/разрешения для API 34, но это сложнее и без выгоды для MVP.
         targetSdk = 33
-        versionCode = 1
-        versionName = "0.1.0"
+        // Версия публичного релиза v1.0.0 (Task 23.2). versionCode монотонно растёт для обновлений.
+        versionCode = 100
+        versionName = "1.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

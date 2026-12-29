@@ -1,0 +1,114 @@
+# ProxySSH
+
+[English](README.md) | **Русский**
+
+**ProxySSH** — минималистичный Open Source Android-клиент для создания защищённого SSH-туннеля (SOCKS5 over SSH + tun2socks) к **вашему собственному VPS-серверу** с поддержкой раздельного туннелирования (Split Tunneling / GeoIP).
+
+> Нейтральная техническая позиция: проект — это универсальный клиент SSH-туннелирования для безопасного доступа к собственной инфраструктуре. Приложение предназначено для использования в соответствии с применимым законодательством и условиями вашего хостинг-провайдера.
+
+## Ключевые факты
+
+- **Нет встроенных серверов.** В приложении нет предустановленных серверов, аккаунтов или сторонних эндпоинтов. Вы подключаете только свой SSH-сервер.
+- **Нет телеметрии и аналитики.** В проекте нет SDK телеметрии, рекламы, аналитики и crash-reporting. См. отчёт аудита: [`SECURITY_AUDIT.md`](SECURITY_AUDIT.md).
+- **Только режим туннеля (аналог `ssh -N`).** Приложение использует только SSH-канал `direct-tcpip` для TCP-forwarding. Оно **не** открывает каналы `exec`, `shell`, `sftp`, `subsystem` и не может выполнять команды или передавать файлы на сервере.
+- **Раздельное туннелирование (GeoIP).** Маршруты рассчитываются так, чтобы трафик к выбранным исключаемым регионам (CIDR-списки RU/IR) шёл напрямую, а остальной трафик — через SSH-туннель.
+- **Защита от утечек DNS.** DNS-запросы из TUN-интерфейса перехватываются локально и отправляются как DNS-over-TCP через локальный SOCKS5 внутри SSH-туннеля (без прямых UDP DNS-запросов провайдеру).
+
+## Как это работает (архитектура)
+
+1. **SSH-подключение** (`SshTunnelManager`, форк JSch/mwiede) подключается к настроенному пользователем `host:port` по паролю или приватному ключу.
+2. Локальный endpoint **SOCKS5** поднимается на `127.0.0.1:10808` (только localhost).
+3. **LocalDnsProxy** слушает `127.0.0.1:1053` и пересылает DNS-over-TCP через локальный SOCKS5-туннель на `1.1.1.1:53`.
+4. **Android VpnService** (`SshVpnService`) создаёт TUN-интерфейс, исключает собственный пакет приложения (`addDisallowedApplication`) для защиты от петли маршрутизации и применяет маршруты split-tunneling.
+5. **hev-socks5-tunnel** (`tun2socks`) перенаправляет пакеты TUN в локальный SOCKS5-прокси.
+6. **TunnelDiagnostics** (опционально) выполняет проверку связи через локальный SOCKS5 (`https://www.google.com/generate_204`) после подключения / по запросу пользователя.
+
+## Модель безопасности (что приложение может и чего не может)
+
+- Может: установить SSH-соединение с вашим сервером и проксировать TCP-трафик через локальный SOCKS5-туннель.
+- Не может: выполнять удалённые команды, открывать интерактивный shell, использовать SFTP/SCP или управлять файлами на сервере (в коде нет каналов `exec`/`shell`/`sftp`/`subsystem`; это покрыто unit-тестом).
+- Секреты (пароль/приватный ключ/passphrase) хранятся в изолированном хранилище (`SecretVaultManager`) на базе Android Keystore / AES-GCM; секреты не пишутся в логи.
+- Экспорт/импорт профилей в JSON выполняется только по явному действию пользователя; экспортированный файл может содержать секреты и требует осторожного обращения.
+
+## Инструкция по безопасности: настройка изолированного пользователя на VPS (только для туннеля)
+
+Создайте отдельного SSH-пользователя, который может только пробрасывать TCP-трафик (без shell и без команд). Выполните на VPS от root/admin:
+
+```bash
+# Создаём отдельного пользователя без интерактивной оболочки
+sudo useradd -m -s /usr/sbin/nologin vpntunnel
+
+# Готовим authorized_keys
+sudo mkdir -p /home/vpntunnel/.ssh
+sudo chmod 700 /home/vpntunnel/.ssh
+# Добавьте ваш ПУБЛИЧНЫЙ ключ в этот файл (одной строкой)
+sudo nano /home/vpntunnel/.ssh/authorized_keys
+sudo chmod 600 /home/vpntunnel/.ssh/authorized_keys
+sudo chown -R vpntunnel:vpntunnel /home/vpntunnel/.ssh
+```
+
+Добавьте блок ограничений в конец `/etc/ssh/sshd_config`:
+
+```sshdconfig
+Match User vpntunnel
+    AllowTcpForwarding yes
+    X11Forwarding no
+    AllowAgentForwarding no
+    PermitTunnel no
+    PermitTTY no
+    ForceCommand /bin/false
+```
+
+Перезагрузите SSH и проверьте:
+
+```bash
+sudo sshd -t && sudo systemctl reload ssh
+# Попытка открыть shell должна завершиться отказом (это ожидаемо):
+ssh vpntunnel@YOUR_SERVER
+```
+
+Примечания по безопасности:
+- Используйте Ed25519-ключ (рекомендуется) и защитите его passphrase.
+- Обновляйте VPS и ограничьте доступ к SSH (firewall, fail2ban, вход только по ключам).
+- Приложение защищается от петли маршрутизации, исключая собственный UID/пакет из VPN-маршрутизации, но серверная изоляция пользователя всё равно обязательна.
+
+## Сборка (только через Docker)
+
+Репозиторий собирается через Docker (JDK/Android SDK на хосте не нужны).
+
+```bash
+# Собрать образ сборщика (один раз)
+docker build -t ssh-vpn-android-builder:latest .
+
+# Тесты + debug-сборка
+docker run --rm -v "$(pwd):/workspace" -v "gradle-cache:/root/.gradle" \
+  -w /workspace ssh-vpn-android-builder:latest \
+  ./gradlew testDebugUnitTest assembleDebug
+
+# Подписанный release APK (нужны локальные release.jks + keystore.properties, оба в .gitignore)
+docker run --rm -v "$(pwd):/workspace" -v "gradle-cache:/root/.gradle" \
+  -w /workspace ssh-vpn-android-builder:latest \
+  ./gradlew testDebugUnitTest assembleDebug assembleRelease
+```
+
+Готовый release APK: `app/build/outputs/apk/release/app-release.apk`.
+
+## Технологический стек
+
+- Kotlin, Jetpack Compose (Material 3), MVVM + Repository
+- Room (профили), Android Keystore / `security-crypto` (секреты)
+- JSch (`com.github.mwiede:jsch`) для SSH + локального SOCKS5 forwarding
+- `hev-socks5-tunnel` для tun2socks
+- Офлайн GeoIP/CIDR split-tunneling
+
+## Прозрачность по сети и приватности
+
+Полный список сетевых соединений приложения и аудит исходного кода задокументированы в [`SECURITY_AUDIT.md`](SECURITY_AUDIT.md).
+
+## GitHub Topics
+
+`android`, `kotlin`, `jetpack-compose`, `ssh-tunnel`, `socks5`, `tun2socks`, `split-tunneling`, `geoip`, `self-hosted`, `vpn-client`
+
+## Лицензия
+
+Проект распространяется по лицензии, указанной в репозитории (добавьте файл `LICENSE` перед публикацией, если требуется).

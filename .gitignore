@@ -25,12 +25,18 @@ signing.properties
 .env
 .env.*
 
+# Экспортированные профили могут содержать хост/логин/секрет — не коммитить.
+*.proxyssh.json
+
 # Собранные артефакты.
 *.apk
 *.aab
 *.ap_
 *.dex
 *.class
+
+# Релизные APK распространяются через GitHub Releases, а не через git.
+releases/*.apk
 
 # Логи и временные файлы.
 *.log
