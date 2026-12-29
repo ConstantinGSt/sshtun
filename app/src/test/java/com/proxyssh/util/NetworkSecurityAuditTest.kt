@@ -122,6 +122,99 @@ class NetworkSecurityAuditTest {
         assertTrue("В AndroidManifest.xml найдены запрещённые маркеры: $hits", hits.isEmpty())
     }
 
+    /**
+     * Task 22.1: приложение должно работать строго в режиме SSH-туннеля (аналог `ssh -N`).
+     *
+     * Разрешён только forwarding-канал `direct-tcpip` (SOCKS5 CONNECT -> удалённый TCP).
+     * Любые каналы выполнения команд/интерактивного доступа/передачи файлов запрещены:
+     * exec, shell, sftp, subsystem.
+     */
+    @Test
+    fun `ssh implementation uses tunnel-only direct-tcpip and no exec shell sftp subsystem`() {
+        val projectRoot = locateProjectRoot()
+        val mainSrc = projectRoot.resolve("app/src/main/java")
+        assertTrue("Не найдена папка production-исходников: $mainSrc", mainSrc.isDirectory)
+
+        val sourceFiles = mainSrc.walkTopDown()
+            .filter { it.isFile && it.extension == "kt" }
+            .toList()
+
+        val violations = mutableListOf<String>()
+        var directTcpIpFound = false
+
+        // Запрещённые SSH-каналы и API. Проверяем как строковые литералы openChannel("..."),
+        // так и прямые использования JSch-классов каналов.
+        val forbiddenChannelLiterals = listOf("exec", "shell", "sftp", "subsystem")
+        val forbiddenApiMarkers = listOf(
+            "ChannelExec",
+            "ChannelShell",
+            "ChannelSftp",
+            "ChannelSubsystem",
+            "openChannel(\"exec\")",
+            "openChannel(\"shell\")",
+            "openChannel(\"sftp\")",
+            "openChannel(\"subsystem\")",
+            "openChannel('exec')",
+            "openChannel('shell')",
+            "openChannel('sftp')",
+            "openChannel('subsystem')"
+        )
+
+        for (file in sourceFiles) {
+            val text = file.readText()
+            val relative = file.relativeTo(projectRoot).invariantSeparatorsPath
+
+            // Фиксируем наличие разрешённого канала, чтобы тест не прошёл "вакуумно".
+            if (text.contains("openChannel(\"direct-tcpip\")")) {
+                directTcpIpFound = true
+            }
+
+            // Проверяем вызовы openChannel(...) на предмет запрещённых типов.
+            OPEN_CHANNEL_REGEX.findAll(text).forEach { match ->
+                val channelType = match.groupValues[1].lowercase()
+                val line = lineNumber(text, match.range.first)
+                if (channelType in forbiddenChannelLiterals) {
+                    violations += "$relative:$line: запрещённый SSH-канал: openChannel(\"$channelType\")"
+                } else if (channelType != "direct-tcpip") {
+                    // Любой другой тип канала тоже запрещён политикой "только туннель".
+                    violations += "$relative:$line: неожиданный SSH-канал (разрешён только direct-tcpip): openChannel(\"$channelType\")"
+                }
+            }
+
+            // Дополнительная страховка: запрещённые JSch-классы/маркеры не должны встречаться.
+            forbiddenApiMarkers.forEach { marker ->
+                val idx = text.indexOf(marker)
+                if (idx >= 0) {
+                    val line = lineNumber(text, idx)
+                    violations += "$relative:$line: запрещённый SSH API/маркер: $marker"
+                }
+            }
+
+            // Явно запрещаем запуск локальных/удалённых команд через Runtime/ProcessBuilder в main-коде.
+            val forbiddenProcessMarkers = listOf("Runtime.getRuntime()", "ProcessBuilder(")
+            forbiddenProcessMarkers.forEach { marker ->
+                val idx = text.indexOf(marker)
+                if (idx >= 0) {
+                    val line = lineNumber(text, idx)
+                    violations += "$relative:$line: запрещённый запуск процесса/команды: $marker"
+                }
+            }
+        }
+
+        assertTrue(
+            "В production-коде не найден openChannel(\"direct-tcpip\") — " +
+                "аудит туннельного режима недостоверен (ожидается SOCKS5 direct-tcpip forwarding)",
+            directTcpIpFound
+        )
+
+        if (violations.isNotEmpty()) {
+            fail(
+                "Нарушение политики 'только SSH-туннель (ssh -N)': найдены запрещённые каналы/API:\n" +
+                    violations.joinToString(separator = "\n")
+            )
+        }
+    }
+
     private fun locateProjectRoot(): File {
         // В Docker/Gradle рабочая директория может быть /workspace или модуль app.
         val userDir = System.getProperty("user.dir") ?: "."
@@ -203,6 +296,8 @@ class NetworkSecurityAuditTest {
         val IPV4_REGEX = Regex(
             """\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b"""
         )
+        // Ищем вызовы JSch Session.openChannel("type") / ('type') в production-коде.
+        val OPEN_CHANNEL_REGEX = Regex("""openChannel\(\s*["']([a-zA-Z0-9_-]+)["']\s*\)""")
         val ALLOWED_PUBLIC_DNS_IPV4 = setOf(
             "1.1.1.1", "1.0.0.1", // Cloudflare
             "8.8.8.8", "8.8.4.4", // Google DNS
