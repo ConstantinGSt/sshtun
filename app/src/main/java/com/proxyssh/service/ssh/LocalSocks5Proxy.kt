@@ -38,6 +38,10 @@ import java.util.concurrent.ConcurrentHashMap
  * Task 20.1: открытие канала вынесено в [Socks5Upstream], а перекачка данных
  * выполняет независимые coroutine-направления с немедленным flush() каждого блока,
  * чтобы TLS handshake не зависал на таймауте чтения.
+ *
+ * Task 21.1: UDP ASSOCIATE поддерживает только DNS (порт 53) — прочие целевые
+ * порты (включая QUIC 443) немедленно закрывают сессию UDP-in-TCP, чтобы клиент
+ * мгновенно переключался на HTTPS/TCP. Буфер перекачки TCP-данных — 64 КБ.
  */
 internal class LocalSocks5Proxy(
     private val session: Session,
@@ -152,6 +156,16 @@ internal class LocalSocks5Proxy(
 
         when (request.command) {
             Socks5Protocol.CMD_FWD_UDP -> {
+                // Task 21.1: UDP ASSOCIATE поддерживает только DNS (порт 53).
+                // Если целевой порт уже известен и не 53, соединение закрывается сразу,
+                // без ответа REP_SUCCEEDED и без ожидания таймаута.
+                if (request.target.port != 0 && request.target.port != DNS_PORT) {
+                    AppLogger.i(
+                        TAG,
+                        "SOCKS5 UDP-in-TCP: отклонённый целевой порт ${request.target.port}, закрытие сессии"
+                    )
+                    return
+                }
                 // Расширенная команда hev-socks5-core (UDP-in-TCP): проксируем DNS-датаграммы
                 // через SSH direct-tcpip, чтобы DNS не терялся при TCP-only SOCKS5.
                 Socks5Protocol.writeReply(output, Socks5Protocol.REP_SUCCEEDED)
@@ -192,7 +206,9 @@ internal class LocalSocks5Proxy(
     /**
      * Обслуживает одно TCP-соединение UDP-in-TCP: читает кадры с UDP-датаграммами
      * и отправляет DNS-запросы (порт 53) через SSH direct-tcpip в формате DNS-over-TCP.
-     * Остальные UDP-пакеты отбрасываются, т.к. SSH SOCKS5 туннелирует только TCP.
+     *
+     * Task 21.1: поддерживается только целевой порт 53. Любой другой порт
+     * (включая QUIC 443) немедленно закрывает сессию UDP-in-TCP.
      */
     private suspend fun relayUdpInTcp(
         client: Socket,
@@ -209,8 +225,17 @@ internal class LocalSocks5Proxy(
                 // Повреждённый кадр или разрыв: закрываем сессию UDP-in-TCP.
                 break
             }
-            // Проксируем только DNS (UDP/53): остальные UDP-направления через SSH TCP невозможны.
-            if (datagram.target.port != DNS_PORT) continue
+            // Task 21.1: прокси туннелирует только DNS (UDP/53) через DNS-over-TCP
+            // через SSH. Любой другой целевой порт (включая QUIC 443) немедленно
+            // закрывает сессию UDP-in-TCP: клиент (hev-socks5-tunnel) мгновенно
+            // переключается на HTTPS/TCP (как Firefox через ssh -D 1080).
+            if (datagram.target.port != DNS_PORT) {
+                AppLogger.i(
+                    TAG,
+                    "SOCKS5 UDP-in-TCP: отклонённый целевой порт ${datagram.target.port}, закрытие сессии"
+                )
+                break
+            }
             val response = forwardDnsOverSsh(client, datagram.target, datagram.payload) ?: continue
             try {
                 UdpInTcpFraming.writeDatagram(output, datagram.addressHeader, response)
@@ -324,7 +349,9 @@ internal class LocalSocks5Proxy(
         const val TAG = "LocalSocks5Proxy"
         const val BACKLOG = 50
         const val HANDSHAKE_TIMEOUT_MS = 10_000
-        const val RELAY_BUFFER_SIZE = 16 * 1024
+        const val RELAY_BUFFER_SIZE = 64 * 1024
+        // Task 21.1: буфер перекачки TCP-данных увеличен до 64 КБ (65536 байт),
+        // чтобы HD-видео (YouTube/QUIC) передавалось без задержек.
         // Порт DNS: UDP-датаграммы на него переводим в DNS-over-TCP через SSH.
         const val DNS_PORT = 53
     }

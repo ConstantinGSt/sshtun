@@ -162,8 +162,8 @@ class LocalSocks5ProxyTest {
                 val clientHello = tlsLikeBlock(recordType = 0x16, payloadSize = 220, seed = 1)
                 assertEchoed(input, output, clientHello)
 
-                // 4. Блок больше буфера relay (16 КБ) проверяет независимость двух направлений.
-                val applicationData = tlsLikeBlock(recordType = 0x17, payloadSize = 48 * 1024, seed = 2)
+                // 4. Блок больше буфера relay (64 КБ) проверяет независимость двух направлений.
+                val applicationData = tlsLikeBlock(recordType = 0x17, payloadSize = 96 * 1024, seed = 2)
                 assertEchoed(input, output, applicationData)
             }
         } finally {
