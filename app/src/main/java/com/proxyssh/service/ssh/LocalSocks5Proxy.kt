@@ -1,7 +1,5 @@
 package com.proxyssh.service.ssh
 
-import com.jcraft.jsch.Channel
-import com.jcraft.jsch.ChannelDirectTCPIP
 import com.jcraft.jsch.Session
 import com.proxyssh.service.dns.DnsTcpFraming
 import com.proxyssh.util.AppLogger
@@ -36,13 +34,19 @@ import java.util.concurrent.ConcurrentHashMap
  * Поэтому прокси принимает SOCKS5 CONNECT от tun2socks и для каждого
  * подключения открывает SSH-канал direct-tcpip через активную [session],
  * после чего прозрачно пересылает байты в обе стороны.
+ *
+ * Task 20.1: открытие канала вынесено в [Socks5Upstream], а перекачка данных
+ * выполняет независимые coroutine-направления с немедленным flush() каждого блока,
+ * чтобы TLS handshake не зависал на таймауте чтения.
  */
 internal class LocalSocks5Proxy(
     private val session: Session,
     private val bindHost: String,
     private val bindPort: Int,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val connectTimeoutMs: Int
+    private val connectTimeoutMs: Int,
+    // Подменяемая фабрика каналов: в продакшене JSch direct-tcpip, в тестах — эхо-сокет.
+    private val upstream: Socks5Upstream = JschSocks5Upstream(session, connectTimeoutMs, bindHost)
 ) {
     @Volatile
     private var serverSocket: ServerSocket? = null
@@ -52,7 +56,7 @@ internal class LocalSocks5Proxy(
 
     // Активные клиенты и каналы нужны для немедленного закрытия при disconnect().
     private val activeSockets = ConcurrentHashMap.newKeySet<Socket>()
-    private val activeChannels = ConcurrentHashMap.newKeySet<Channel>()
+    private val activeChannels = ConcurrentHashMap.newKeySet<Socks5UpstreamChannel>()
 
     /** Прокси запущен и его accept-loop активен. */
     val isRunning: Boolean
@@ -60,6 +64,10 @@ internal class LocalSocks5Proxy(
             val socket = serverSocket ?: return false
             return !socket.isClosed && proxyScope?.isActive == true
         }
+
+    /** Фактический порт прослушивания после [start] (актуально при bindPort=0 в тестах). */
+    val boundPort: Int
+        get() = serverSocket?.localPort ?: bindPort
 
     /**
      * Биндит loopback-сокет и запускает обработку подключений.
@@ -114,7 +122,7 @@ internal class LocalSocks5Proxy(
         runCatching { socket?.close() }
         activeSockets.forEach { runCatching { it.close() } }
         activeSockets.clear()
-        activeChannels.forEach { runCatching { it.disconnect() } }
+        activeChannels.forEach { runCatching { it.close() } }
         activeChannels.clear()
     }
 
@@ -161,6 +169,9 @@ internal class LocalSocks5Proxy(
         }
 
         val target = request.target
+        // ВАЖНО (Task 20.1): сначала реально открываем SSH-канал (JSch ждёт подтверждения),
+        // и только при успехе отправляем клиенту SOCKS5 REP_SUCCEEDED. Иначе TLS-клиент
+        // начинает handshake в никуда и ловит Read timed out.
         val channel = openChannel(client, target)
         if (channel == null) {
             runCatching { Socks5Protocol.writeReply(output, Socks5Protocol.REP_CONNECTION_REFUSED) }
@@ -174,7 +185,7 @@ internal class LocalSocks5Proxy(
             relay(client, input, output, channel)
         } finally {
             activeChannels.remove(channel)
-            runCatching { channel.disconnect() }
+            runCatching { channel.close() }
         }
     }
 
@@ -216,74 +227,52 @@ internal class LocalSocks5Proxy(
         query: ByteArray
     ): ByteArray? {
         if (query.size < DnsTcpFraming.MIN_DNS_MESSAGE_SIZE) return null
-        var channel: ChannelDirectTCPIP? = null
+        val opened = openChannel(client, target) ?: return null
         return try {
-            val opened = session.openChannel("direct-tcpip") as ChannelDirectTCPIP
-            channel = opened
-            opened.setHost(target.host)
-            opened.setPort(target.port)
-            opened.setOrgIPAddress(client.inetAddress?.hostAddress ?: bindHost)
-            opened.setOrgPort(client.port)
-            opened.connect(connectTimeoutMs)
-            if (!opened.isConnected) {
-                null
-            } else {
-                activeChannels.add(opened)
-                val out = opened.outputStream
-                val dnsIn = DataInputStream(opened.inputStream)
-                // Удалённый DNS по TCP ожидает 2-байтовый префикс длины (RFC 1035).
-                DnsTcpFraming.writeFrame(out, query)
-                DnsTcpFraming.readFrame(dnsIn)
-            }
+            val out = opened.output
+            val dnsIn = DataInputStream(opened.input)
+            // Удалённый DNS по TCP ожидает 2-байтовый префикс длины (RFC 1035).
+            DnsTcpFraming.writeFrame(out, query)
+            DnsTcpFraming.readFrame(dnsIn)
         } catch (_: Exception) {
             null
         } finally {
-            channel?.let { opened ->
-                activeChannels.remove(opened)
-                runCatching { opened.disconnect() }
-            }
+            activeChannels.remove(opened)
+            runCatching { opened.close() }
         }
     }
 
-    private fun openChannel(client: Socket, target: Socks5ConnectTarget): ChannelDirectTCPIP? {
-        var channel: ChannelDirectTCPIP? = null
-        return try {
-            val opened = session.openChannel("direct-tcpip") as ChannelDirectTCPIP
-            channel = opened
-            opened.setHost(target.host)
-            opened.setPort(target.port)
-            opened.setOrgIPAddress(client.inetAddress?.hostAddress ?: bindHost)
-            opened.setOrgPort(client.port)
-            opened.connect(connectTimeoutMs)
-            if (!opened.isConnected) {
-                runCatching { opened.disconnect() }
-                null
-            } else {
-                activeChannels.add(opened)
-                opened
-            }
+    /** Открывает канал через [upstream] и регистрирует его для принудительного закрытия в stop(). */
+    private fun openChannel(client: Socket, target: Socks5ConnectTarget): Socks5UpstreamChannel? {
+        val opened = try {
+            upstream.open(target, client)
         } catch (_: Exception) {
-            runCatching { channel?.disconnect() }
             null
-        }
+        } ?: return null
+        activeChannels.add(opened)
+        return opened
     }
 
+    /**
+     * Двунаправленная перекачка байтов между локальным клиентом и upstream-каналом.
+     *
+     * Два направления работают в независимых корутинах: блокирующее чтение в одну сторону
+     * не мешает записи в другую. Каждый прочитанный блок сразу пишется и сбрасывается
+     * через [OutputStream.flush], поэтому TLS ClientHello/ServerHello не застревают в буферах.
+     */
     private suspend fun relay(
         client: Socket,
         input: InputStream,
         output: OutputStream,
-        channel: ChannelDirectTCPIP
+        channel: Socks5UpstreamChannel
     ) {
         coroutineScope {
-            val channelInput = channel.inputStream
-            val channelOutput = channel.outputStream
             val finished = CompletableDeferred<Unit>()
 
             // Направление client -> SSH: байты из локального сокета в канал direct-tcpip.
             val clientToSsh = launch {
                 try {
-                    input.copyTo(channelOutput, RELAY_BUFFER_SIZE)
-                    channelOutput.flush()
+                    pump(input, channel.output)
                 } catch (_: Exception) {
                     // Обрыв любой из сторон завершает relay и закрывает соединение.
                 } finally {
@@ -293,8 +282,7 @@ internal class LocalSocks5Proxy(
             // Направление SSH -> client: ответ удалённого хоста обратно в локальный сокет.
             val sshToClient = launch {
                 try {
-                    channelInput.copyTo(output, RELAY_BUFFER_SIZE)
-                    output.flush()
+                    pump(channel.input, output)
                 } catch (_: Exception) {
                     // Обрыв любой из сторон завершает relay и закрывает соединение.
                 } finally {
@@ -303,16 +291,32 @@ internal class LocalSocks5Proxy(
             }
 
             try {
+                // Ждём завершения любого направления, после чего закрываем оба.
                 finished.await()
             } finally {
-                // Закрытие сокета и канала разблокирует оба блокирующих copyTo.
+                // Закрытие сокета и канала разблокирует оба блокирующих read().
                 withContext(NonCancellable) {
                     clientToSsh.cancel()
                     sshToClient.cancel()
                     runCatching { client.close() }
-                    runCatching { channel.disconnect() }
+                    runCatching { channel.close() }
                 }
             }
+        }
+    }
+
+    /**
+     * Перекачивает поток блоками фиксированного размера.
+     * После каждого блока вызывается flush(): это критично для интерактивных протоколов (TLS).
+     */
+    private suspend fun pump(source: InputStream, sink: OutputStream) {
+        val buffer = ByteArray(RELAY_BUFFER_SIZE)
+        while (currentCoroutineContext().isActive) {
+            val read = source.read(buffer)
+            if (read < 0) return
+            if (read == 0) continue
+            sink.write(buffer, 0, read)
+            sink.flush()
         }
     }
 

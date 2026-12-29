@@ -23,7 +23,6 @@ import com.proxyssh.service.dns.LocalDnsProxy
 import com.proxyssh.service.network.AndroidNetworkMonitor
 import com.proxyssh.service.network.TunnelDiagnostics
 import com.proxyssh.service.network.TunnelDiagnosticsState
-import com.proxyssh.service.ssh.SocketProtector
 import com.proxyssh.service.ssh.SshConnectionSupervisor
 import com.proxyssh.service.ssh.SshTunnelManager
 import com.proxyssh.util.AppLogger
@@ -246,10 +245,9 @@ class SshVpnService : VpnService() {
             ioDispatcher = Dispatchers.IO,
             localSocksHost = SshTunnelManager.DEFAULT_SOCKS_HOST,
             localSocksPort = SshTunnelManager.DEFAULT_SOCKS_PORT,
-            serverRepository = repository,
-            // Task 18.1: каждый исходящий TCP-сокет SSH защищаем через VpnService.protect()
-            // в дополнение к addDisallowedApplication — двойная защита от петли маршрутизации.
-            socketProtector = SocketProtector { socket -> this@SshVpnService.protect(socket) }
+            serverRepository = repository
+            // Task 20.1: protect()-обёртка сокета SSH убрана (TUN ещё не создан до establish());
+            // петля маршрутизации исключена через addDisallowedApplication(packageName).
         )
         val connectionSupervisor = SshConnectionSupervisor(
             tunnel = tunnel,
