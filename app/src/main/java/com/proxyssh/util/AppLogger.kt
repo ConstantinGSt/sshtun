@@ -22,13 +22,17 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 /**
- * Глобальный логгер приложения (Task 9.1).
+ * Глобальный логгер приложения (Task 9.1, Task 21.2).
  *
  * - Хранит логи в памяти как [StateFlow] списка строк, чтобы UI мог подписаться и
  *   показывать их в реальном времени (окно логов на главном экране, Task 9.3).
  * - Потокобезопасен: записи могут идти с IO-потоков SSH/VPN/DNS.
  * - Обязательно фильтрует секреты (пароли, passphrase, приватные ключи) и
  *   не допускает утечки реальных адресов серверов в лог.
+ * - Файл [SESSION_LOG_FILE_NAME] в Downloads содержит строго последние
+ *   [MAX_LINES] строк текущей сессии; при старте приложения (Application.onCreate)
+ *   файл перезаписывается (старый файл из предыдущей установки APK удаляется).
+ * - Сообщение с маркером "SOCKS5 UDP-in-TCP" логируется не чаще одного раза за сессию.
  *
  * ВАЖНО (security): вызывающий код НЕ должен передавать пароли/ключи/хосты.
  * Санитайзер — вторая линия защиты на случай случайной передачи.
@@ -38,8 +42,18 @@ object AppLogger {
     /** Максимальное число строк в буфере, чтобы не раздувать память при долгой сессии. */
     const val MAX_LINES: Int = 500
 
-    /** Имя файла лога в системной папке Downloads (Task 9.2). */
-    const val LOG_FILE_NAME: String = "ProxySSH_log.txt"
+    /**
+     * Имя файла лога сессии в системной папке Downloads (Task 21.2).
+     * Файл перезаписывается при старте приложения и содержит строго
+     * последние [MAX_LINES] строк текущей сессии.
+     */
+    const val SESSION_LOG_FILE_NAME: String = "ProxySSH_session.log"
+
+    /**
+     * Маркер сообщения о поднятой UDP-in-TCP сессии (локальный SOCKS5 UDP-in-TCP).
+     * Task 21.2: такое сообщение логируется не чаще одного раза за сессию.
+     */
+    private const val UDP_IN_TCP_LOG_MARKER: String = "SOCKS5 UDP-in-TCP"
 
     // Формат времени фиксированный (UTC-подобный локальный не нужен; HH:mm:ss достаточно для отладки).
     private val timeFormat: ThreadLocal<SimpleDateFormat> = ThreadLocal.withInitial {
@@ -81,11 +95,21 @@ object AppLogger {
     @Volatile
     private var crashHandlerInstalled: Boolean = false
 
+    // Task 21.2: сообщение "SOCKS5 UDP-in-TCP" логируется не чаще одного раза за сессию.
+    // Остальные сообщения с этим маркером (например, "отклонённый целевой порт ...")
+    // подавляются вместе с первым, чтобы не спамить UI-терминал и файл.
+    @Volatile
+    private var udpLoggedOnce: Boolean = false
+
     private val initLock = Any()
 
     /**
-     * Инициализирует запись логов в системную папку Downloads (Task 9.2).
+     * Инициализирует запись логов в системную папку Downloads (Task 9.2, Task 21.2).
      * Безопасно вызывать многократно (из Activity/Service) — повторная инициализация игнорируется.
+     *
+     * Task 21.2: при первой инициализации (из `Application.onCreate`) начинается новая сессия:
+     * буфер логов сбрасывается, а файл [SESSION_LOG_FILE_NAME] перезаписывается
+     * (старый файл, например из предыдущей установки APK, больше не остаётся).
      *
      * Контекст сохраняется как applicationContext, поэтому утечки Activity не происходит.
      */
@@ -96,29 +120,14 @@ object AppLogger {
         synchronized(initLock) {
             if (fileSinkReady) return
             try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    // Android 10+: MediaStore.Downloads, без разрешений на запись в память.
-                    mediaStoreUri = resolveOrCreateDownloadsEntry(app)
-                } else {
-                    // Android 8-9: прямой путь в системную папку Downloads (без лишних разрешений
-                    // по условию задачи; доступ может зависеть от устройства/политик).
-                    val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-                    if (!dir.exists()) dir.mkdirs()
-                    legacyFile = File(dir, LOG_FILE_NAME)
-                }
+                // Задача 21.2: новая сессия — чистый буфер и сброс флага уникального лога.
+                resetSession()
+                // Настраиваем файловую цель (MediaStore.Downloads на API 29+,
+                // с автоматическим fallback на прямой файл при SecurityException).
+                setupFileSink(app)
                 fileSinkReady = true
-                // Сбрасываем уже накопленные in-memory логи в файл, чтобы не терять ранние события.
-                val snapshot = _lines.value
-                if (snapshot.isNotEmpty()) {
-                    val payload = snapshot.joinToString(separator = "\n", postfix = "\n")
-                    fileExecutor.execute {
-                        try {
-                            appendToFileSink(app, payload)
-                        } catch (t: Throwable) {
-                            android.util.Log.w("AppLogger", "Не удалось записать начальный снимок лога в файл", t)
-                        }
-                    }
-                }
+                // Перезаписываем файл пустым снимком, чтобы старый файл не оставался.
+                publishFileSnapshot()
             } catch (t: Throwable) {
                 // Не роняем приложение из-за проблем с файловым логом: in-memory лог продолжит работать.
                 android.util.Log.w("AppLogger", "Не удалось инициализировать файловый лог в Downloads", t)
@@ -127,10 +136,36 @@ object AppLogger {
     }
 
     /**
+     * Task 21.2: сброс сессии — пустой буфер логов и сброс флага уникального лога
+     * сообщения "SOCKS5 UDP-in-TCP".
+     */
+    private fun resetSession() {
+        _lines.value = emptyList()
+        udpLoggedOnce = false
+    }
+
+    /**
+     * Task 21.2: настраивает файловую цель для [SESSION_LOG_FILE_NAME].
+     * Android 10+: MediaStore.Downloads; при SecurityException (запрет доступа)
+     * автоматически переходим на прямой файл в системной папке Downloads.
+     */
+    private fun setupFileSink(app: Context) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            mediaStoreUri = resolveOrCreateDownloadsEntry(app)
+        }
+        if (mediaStoreUri == null) {
+            // Fallback для API 8-9 и для устройств, где MediaStore недоступен (SecurityException).
+            val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            if (!dir.exists()) dir.mkdirs()
+            legacyFile = File(dir, SESSION_LOG_FILE_NAME)
+        }
+    }
+
+    /**
      * Устанавливает process-wide обработчик необработанных исключений (Task 11.2).
      *
      * Зачем: любой фатальный краш (в т.ч. JNI/UnsatisfiedLinkError в tun2socks, NPE в сервисе)
-     * должен попасть в AppLogger и в файл Downloads/ProxySSH_log.txt до завершения процесса.
+     * должен попасть в AppLogger и в файл Downloads/ProxySSH_session.log до завершения процесса.
      * Альтернатива: try/catch в отдельных местах — не ловит крэши в фоновых потоках/нативных
      * колбэках и оставляет "пустой" лог.
      */
@@ -159,7 +194,7 @@ object AppLogger {
     /**
      * Best-effort ожидание записи всех уже поставленных лог-строк в файл.
      * Используется при фатальном краше и для диагностики нативного краша (Task 16.1):
-     * если процесс упадёт сразу после JNI-вызова, строки уже будут в ProxySSH_log.txt.
+     * если процесс упадёт сразу после JNI-вызова, строки уже будут в ProxySSH_session.log.
      *
      * @param timeoutMs максимальное время ожидания; по истечении просто возвращаемся.
      */
@@ -202,13 +237,13 @@ object AppLogger {
      * Файловая очистка выполняется асинхронно, чтобы не блокировать UI.
      */
     fun clear() {
-        _lines.value = emptyList()
+        // Task 21.2: очистка также сбрасывает флаг уникального лога.
+        resetSession()
         val ctx = appContext ?: return
-        // Сбрасываем файловую цель и пересоздаём пустой файл, чтобы очистка была надёжной
-        // даже если предыдущий Uri/файл стал недоступен.
+        // Перезаписываем файл пустым снимком (файл содержит 0 строк).
         fileExecutor.execute {
             try {
-                clearFileSink(ctx)
+                writeSessionFile(ctx)
             } catch (t: Throwable) {
                 android.util.Log.w("AppLogger", "Не удалось очистить файловый лог", t)
             }
@@ -223,6 +258,14 @@ object AppLogger {
 
     @Synchronized
     private fun append(level: String, tag: String, message: String, throwable: Throwable?) {
+        // Task 21.2: сообщение с маркером "SOCKS5 UDP-in-TCP" логируется
+        // не чаще одного раза за сессию. Остальные сообщения с этим маркером
+        // (например, "отклонённый целевой порт ...") подавляются вместе с первым,
+        // чтобы не спамить UI-терминал и файл.
+        if (message.contains(UDP_IN_TCP_LOG_MARKER)) {
+            if (udpLoggedOnce) return
+            udpLoggedOnce = true
+        }
         val timestamp = requireNotNull(timeFormat.get()).format(Date())
         val safeTag = sanitize(tag)
         val safeMessage = sanitize(message)
@@ -240,61 +283,50 @@ object AppLogger {
             val merged = current + newLines
             if (merged.size <= MAX_LINES) merged else merged.takeLast(MAX_LINES)
         }
-        // Зеркалируем в файл Downloads асинхронно (Task 9.2).
-        val ctx = appContext
-        if (ctx != null) {
-            val payload = newLines.joinToString(separator = "\n", postfix = "\n")
-            fileExecutor.execute {
-                try {
-                    appendToFileSink(ctx, payload)
-                } catch (t: Throwable) {
-                    // Не используем AppLogger.* здесь, чтобы избежать рекурсии при ошибке записи.
-                    android.util.Log.w("AppLogger", "Не удалось записать строку лога в файл", t)
-                }
-            }
-        }
+        // Task 21.2: файл всегда содержит строго последние MAX_LINES строк сессии,
+        // поэтому переписываем весь снимок (перезаписывая файл), а не дописываем отдельные строки.
+        publishFileSnapshot()
     }
 
     /**
-     * Дописывает готовый (уже санитайзированный) текст в файл лога в Downloads.
-     * Вызывается ТОЛЬКО с fileExecutor.
+     * Task 21.2: переписывает файл лога в Downloads на текущее содержимое памяти
+     * (строго последние MAX_LINES строк сессии), обрезая старое содержимое.
+     * Вызывается из fileExecutor (и из clear()).
      */
-    private fun appendToFileSink(context: Context, payload: String) {
+    private fun writeSessionFile(context: Context) {
         ensureFileSinkReady(context)
+        // Снимок = последние MAX_LINES строк текущей сессии (та же грань, что и в памяти).
+        val snapshot = _lines.value
+        val payload = snapshot.joinToString(separator = "\n", postfix = "\n")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val uri = mediaStoreUri ?: return
-            // "wa" = write+append: дописываем в конец без перезаписи существующего содержимого.
-            context.contentResolver.openOutputStream(uri, "wa")?.use { out ->
-                out.write(payload.toByteArray(Charsets.UTF_8))
-                out.flush()
-            }
-        } else {
-            val file = legacyFile ?: return
-            FileOutputStream(file, true).use { out ->
-                out.write(payload.toByteArray(Charsets.UTF_8))
-                out.flush()
-            }
-        }
-    }
-
-    /**
-     * Очищает файл лога в Downloads. Вызывается ТОЛЬКО с fileExecutor.
-     * Для MediaStore перезаписываем содержимое через режим "rwt" (truncate).
-     */
-    private fun clearFileSink(context: Context) {
-        ensureFileSinkReady(context)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val uri = mediaStoreUri ?: return
-            // "rwt" обрезает файл до нуля, сохраняя ту же запись MediaStore.
+            // "rwt" = read+write+truncate: полностью заменяем содержимое записи.
             context.contentResolver.openOutputStream(uri, "rwt")?.use { out ->
-                out.write(ByteArray(0))
+                out.write(payload.toByteArray(Charsets.UTF_8))
                 out.flush()
             }
         } else {
             val file = legacyFile ?: return
-            // Перезапись пустым содержимым; файл остаётся в Downloads.
+            // Перезапись целиком (режим без append); файл остаётся в Downloads.
             FileOutputStream(file, false).use { out ->
+                out.write(payload.toByteArray(Charsets.UTF_8))
                 out.flush()
+            }
+        }
+    }
+
+    /**
+     * Task 21.2: публикует текущий снимок логов в файл, перезаписывая его.
+     * Вызывается из fileExecutor-потока.
+     */
+    private fun publishFileSnapshot() {
+        val ctx = appContext ?: return
+        fileExecutor.execute {
+            try {
+                writeSessionFile(ctx)
+            } catch (t: Throwable) {
+                // Не используем AppLogger.* здесь, чтобы избежать рекурсии при ошибке записи.
+                android.util.Log.w("AppLogger", "Не удалось записать снимок лога в файл", t)
             }
         }
     }
@@ -306,10 +338,26 @@ object AppLogger {
     }
 
     /**
-     * Находит существующую запись ProxySSH_log.txt в MediaStore.Downloads или создаёт новую.
-     * Возвращает Uri для последующей записи. Вызывать только на API 29+.
+     * Task 21.2: находит (или создаёт) запись [SESSION_LOG_FILE_NAME] в MediaStore.Downloads.
+     * При SecurityException (запрет доступа к MediaStore.Downloads) возвращает null,
+     * чтобы вызывающий код переключился на fallback (прямой файл в Downloads).
      */
     private fun resolveOrCreateDownloadsEntry(context: Context): android.net.Uri? {
+        return try {
+            findOrGetSessionFileEntry(context)
+        } catch (t: SecurityException) {
+            // Task 21.2: доступ к MediaStore.Downloads запрещён (SecurityException).
+            // Возвращаем null — setupFileSink переключится на fallback (прямой файл в Downloads).
+            null
+        }
+    }
+
+    /**
+     * Находит существующую запись [SESSION_LOG_FILE_NAME] в MediaStore.Downloads или создаёт новую.
+     * Если старый файл остался от предыдущей установки APK, запись автоматически пересоздаётся.
+     * Вызывать только на API 29+. Возвращает null, если запись создать не удалось.
+     */
+    private fun findOrGetSessionFileEntry(context: Context): android.net.Uri? {
         val resolver = context.contentResolver
         val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
         val relativePath = Environment.DIRECTORY_DOWNLOADS + "/"
@@ -317,7 +365,7 @@ object AppLogger {
         // Сначала пытаемся найти уже существующий наш файл, чтобы не плодить дубликаты.
         val projection = arrayOf(MediaStore.Downloads._ID)
         val selection = "${MediaStore.Downloads.DISPLAY_NAME}=? AND ${MediaStore.Downloads.RELATIVE_PATH}=?"
-        val selectionArgs = arrayOf(LOG_FILE_NAME, relativePath)
+        val selectionArgs = arrayOf(SESSION_LOG_FILE_NAME, relativePath)
         resolver.query(collection, projection, selection, selectionArgs, null)?.use { cursor ->
             val idIndex = cursor.getColumnIndex(MediaStore.Downloads._ID)
             if (idIndex >= 0 && cursor.moveToFirst()) {
@@ -328,10 +376,10 @@ object AppLogger {
 
         // Файла нет — создаём новую запись в Downloads.
         val values = ContentValues().apply {
-            put(MediaStore.Downloads.DISPLAY_NAME, LOG_FILE_NAME)
+            put(MediaStore.Downloads.DISPLAY_NAME, SESSION_LOG_FILE_NAME)
             put(MediaStore.Downloads.MIME_TYPE, "text/plain")
             put(MediaStore.Downloads.RELATIVE_PATH, relativePath)
-            // IS_PENDING не ставим: файл сразу доступен пользователю; пишем небольшими append-ами.
+            // IS_PENDING не ставим: файл сразу доступен пользователю; пишем rewrite-ами.
         }
         return resolver.insert(collection, values)
     }

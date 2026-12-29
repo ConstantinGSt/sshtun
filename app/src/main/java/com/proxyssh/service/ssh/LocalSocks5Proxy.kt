@@ -215,6 +215,10 @@ internal class LocalSocks5Proxy(
         input: DataInputStream,
         output: OutputStream
     ) {
+        // Task 21.2: AppLogger логирует сообщения с маркером "SOCKS5 UDP-in-TCP"
+        // не чаще одного раза за сессию (флаг udpLoggedOnce в AppLogger),
+        // поэтому повторные такие сообщения (другие "отклонённый порт" и т.п.)
+        // не попадают ни в UI-терминал, ни в файл.
         AppLogger.i(TAG, "SOCKS5 UDP-in-TCP: подключение принято, DNS будут идти через SSH как DNS-over-TCP")
         while (currentCoroutineContext().isActive) {
             val datagram = try {

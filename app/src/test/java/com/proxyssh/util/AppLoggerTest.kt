@@ -85,4 +85,32 @@ class AppLoggerTest {
         AppLogger.clear()
         assertEquals(emptyList<String>(), AppLogger.lines.value)
     }
+
+    @Test
+    fun `udp-in-tcp message is logged only once per session`() {
+        AppLogger.i(
+            "LocalSocks5Proxy",
+            "SOCKS5 UDP-in-TCP: подключение принято, DNS будут идти через SSH как DNS-over-TCP"
+        )
+        // Повторное появление маркера (другой "отклонённый порт" и т.п.) подавляется.
+        AppLogger.i("LocalSocks5Proxy", "SOCKS5 UDP-in-TCP: отклонённый целевой порт 443, закрытие сессии")
+
+        val udpLines = AppLogger.lines.value.filter { it.contains("SOCKS5 UDP-in-TCP") }
+        assertEquals(1, udpLines.size)
+    }
+
+    @Test
+    fun `session log file name`() {
+        assertEquals("ProxySSH_session.log", AppLogger.SESSION_LOG_FILE_NAME)
+    }
+
+    @Test
+    fun `lines keep only the last MAX_LINES`() {
+        repeat(AppLogger.MAX_LINES + 10) { idx -> AppLogger.i("Test", "line $idx") }
+
+        val lines = AppLogger.lines.value
+        assertEquals(AppLogger.MAX_LINES, lines.size)
+        // Индексы 0..MAX_LINES+9, последний из них отброшен, последняя останется.
+        assertTrue(lines.last().contains("line ${AppLogger.MAX_LINES + 9}"))
+    }
 }

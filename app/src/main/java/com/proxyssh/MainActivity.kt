@@ -110,7 +110,7 @@ class MainActivity : ComponentActivity() {
                             }
                         },
                         onSettingsClick = { showSettings = true },
-                        // Task 9.2: очистка буфера логов и файла ProxySSH_log.txt в Downloads.
+                        // Task 9.2: очистка буфера логов и файла ProxySSH_session.log в Downloads.
                         onClearLog = {
                             AppLogger.clear()
                             AppLogger.i("MainActivity", "Лог очищен пользователем")
