@@ -273,13 +273,20 @@ class SshVpnService : VpnService() {
         // 5. Только теперь поднимаем TUN: SOCKS5 и DNS уже готовы принимать трафик.
         // С этого момента пакеты идут в TUN, поэтому движок должен стартовать сразу после establish().
         AppLogger.i(TAG, "Шаг 5/6: создание TUN-интерфейса через VpnService.Builder")
-        val vpnInterface = establishTunInterface(geoIpRouter)
+        // Переменная nullable, чтобы после detachFd() обнулить ссылку на ParcelFileDescriptor
+        // и исключить повторное закрытие уже переданного движку fd (Task 14.1).
+        var vpnInterface: ParcelFileDescriptor? = establishTunInterface(geoIpRouter)
             ?: throw IllegalStateException("Не удалось поднять TUN-интерфейс")
         AppLogger.i(TAG, "TUN-интерфейс создан")
 
         // Владение fd передаём Go-движку через detachFd, чтобы Android не закрыл его сам.
-        val tunFd = vpnInterface.detachFd()
+        // Безопасный вызов нужен, т.к. Kotlin не делает smart-cast для изменяемого nullable var.
+        val tunFd = vpnInterface?.detachFd()
+            ?: throw IllegalStateException("TUN-интерфейс недоступен для detachFd")
+        // После detach fd принадлежит только нам/движку — обнуляем ссылку на PFD.
+        vpnInterface = null
         pendingTunFd = tunFd
+        AppLogger.i(TAG, "TUN fd получен через detachFd (fd=$tunFd), ссылка ParcelFileDescriptor обнулена")
 
         // 6. tun2socks: TUN fd -> локальный SOCKS5 127.0.0.1:10808.
         AppLogger.i(TAG, "Шаг 6/6: запуск tun2socks (TUN -> SOCKS5 127.0.0.1:10808)")
