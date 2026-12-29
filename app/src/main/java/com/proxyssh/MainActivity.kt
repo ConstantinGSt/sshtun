@@ -89,7 +89,11 @@ class MainActivity : ComponentActivity() {
                         onBack = { showSettings = false },
                         onSaveProfile = settingsViewModel::saveProfile,
                         onDeleteProfile = settingsViewModel::deleteProfile,
-                        onLoadSecret = settingsViewModel::loadSecretForEditing
+                        onLoadSecret = settingsViewModel::loadSecretForEditing,
+                        // Task 20.2: импорт/экспорт JSON-профилей (.proxyssh.json).
+                        onImportProfile = settingsViewModel::importProfile,
+                        onExportProfile = settingsViewModel::exportProfile,
+                        onExportDraft = settingsViewModel::exportDraft
                     )
                 } else {
                     val state by viewModel.uiState.collectAsState()

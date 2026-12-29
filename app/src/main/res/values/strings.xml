@@ -77,4 +77,14 @@
     <!-- Диагностика связи (Task 18.2). -->
     <string name="main_run_diagnostics">Тест связи (Ping)</string>
     <string name="main_diagnostics_running">Проверка связи…</string>
+
+    <!-- Экспорт/импорт профиля в файл (Task 20.2). -->
+    <string name="settings_import_profile">Импорт профиля из файла</string>
+    <string name="settings_export_profile">Экспортировать профиль в Downloads</string>
+    <string name="settings_import_success">Профиль импортирован: %1$s</string>
+    <string name="settings_import_error">Не удалось импортировать профиль: %1$s</string>
+    <string name="settings_export_success">Профиль экспортирован: %1$s</string>
+    <string name="settings_export_error">Не удалось экспортировать профиль: %1$s</string>
+    <string name="settings_file_read_error">ошибка чтения файла</string>
+    <string name="settings_file_write_error">ошибка записи файла</string>
 </resources>

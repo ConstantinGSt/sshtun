@@ -2,6 +2,7 @@ package com.proxyssh.ui.screens
 
 import android.content.Context
 import android.net.Uri
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -27,6 +28,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Visibility
@@ -67,6 +69,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.text.KeyboardOptions
 import com.proxyssh.R
+import com.proxyssh.data.transfer.DownloadsFileStore
 import com.proxyssh.domain.models.AuthType
 import com.proxyssh.domain.models.ServerProfile
 import com.proxyssh.domain.models.ServerSecret
@@ -92,12 +95,55 @@ fun SettingsScreen(
     onSaveProfile: (ServerProfile, ServerSecret?, (Boolean, String?) -> Unit) -> Unit,
     onDeleteProfile: (ServerProfile, (String?) -> Unit) -> Unit,
     onLoadSecret: suspend (ServerProfile) -> ServerSecret?,
+    // Task 20.2: импорт JSON-профиля в БД/Vault (секрет не возвращается в UI-состояние списка).
+    onImportProfile: (String, (Boolean, String?) -> Unit) -> Unit,
+    // Task 20.2: экспорт сохранённого незалоченного профиля в Downloads.
+    onExportProfile: (ServerProfile, (String?, String?) -> Unit) -> Unit,
+    // Task 20.2: экспорт черновика из формы создания/редактирования (до блокировки).
+    onExportDraft: (ServerProfile, ServerSecret, (String?, String?) -> Unit) -> Unit,
     modifier: Modifier = Modifier
 ) {
     var showEditor by remember { mutableStateOf(false) }
     var editingProfile by remember { mutableStateOf<ServerProfile?>(null) }
     var profileToDelete by remember { mutableStateOf<ServerProfile?>(null) }
     var actionError by remember { mutableStateOf<String?>(null) }
+
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    // Уведомления о результате импорта/экспорта показываем через Toast с именем файла.
+    val showToast: (String) -> Unit = { message ->
+        Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+    }
+
+    // Task 20.2: выбор файла профиля через системный GetContent (любой .json/.proxyssh).
+    val importLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            scope.launch {
+                // Чтение файла идёт на Dispatchers.IO внутри DownloadsFileStore.
+                runCatching { DownloadsFileStore.readTextFromUri(context, uri) }
+                    .onSuccess { json ->
+                        onImportProfile(json) { success, info ->
+                            val message = if (success) {
+                                context.getString(R.string.settings_import_success, info.orEmpty())
+                            } else {
+                                context.getString(R.string.settings_import_error, info.orEmpty())
+                            }
+                            showToast(message)
+                        }
+                    }
+                    .onFailure { error ->
+                        showToast(
+                            context.getString(
+                                R.string.settings_import_error,
+                                error.message ?: context.getString(R.string.settings_file_read_error)
+                            )
+                        )
+                    }
+            }
+        }
+    }
 
     // Task 15.1: форма редактирования — отдельный полноэкранный экран, а не Dialog.
     // Пока форма открыта, список и его BackHandler не композируются.
@@ -106,7 +152,9 @@ fun SettingsScreen(
             profile = editingProfile,
             onDismiss = { showEditor = false },
             onSave = onSaveProfile,
-            onLoadSecret = onLoadSecret
+            onLoadSecret = onLoadSecret,
+            onExportDraft = onExportDraft,
+            onShowToast = showToast
         )
         return
     }
@@ -156,6 +204,21 @@ fun SettingsScreen(
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
                 )
             }
+            // Task 20.2: всегда доступная кнопка импорта профиля из файла.
+            OutlinedButton(
+                onClick = { importLauncher.launch("*/*") },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.FolderOpen,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.size(6.dp))
+                Text(stringResource(R.string.settings_import_profile))
+            }
             when {
                 state.isLoading -> {
                     Box(
@@ -192,7 +255,26 @@ fun SettingsScreen(
                                     editingProfile = profile
                                     showEditor = true
                                 },
-                                onDelete = { profileToDelete = profile }
+                                onDelete = { profileToDelete = profile },
+                                // Экспорт разрешён только для незалоченных профилей:
+                                // иначе кнопка обошла бы маску скрытого секрета.
+                                onExport = if (!profile.isLocked) {
+                                    {
+                                        onExportProfile(profile) { fileName, error ->
+                                            val message = if (fileName != null) {
+                                                context.getString(R.string.settings_export_success, fileName)
+                                            } else {
+                                                context.getString(
+                                                    R.string.settings_export_error,
+                                                    error ?: context.getString(R.string.settings_file_write_error)
+                                                )
+                                            }
+                                            showToast(message)
+                                        }
+                                    }
+                                } else {
+                                    null
+                                }
                             )
                         }
                     }
@@ -239,7 +321,8 @@ fun SettingsScreen(
 private fun ProfileCard(
     profile: ServerProfile,
     onClick: () -> Unit,
-    onDelete: () -> Unit
+    onDelete: () -> Unit,
+    onExport: (() -> Unit)? = null
 ) {
     Card(
         modifier = Modifier
@@ -295,6 +378,15 @@ private fun ProfileCard(
                     }
                 }
             }
+            // Task 20.2: кнопка экспорта в Downloads есть только у незалоченных профилей.
+            if (onExport != null) {
+                IconButton(onClick = onExport) {
+                    Icon(
+                        imageVector = Icons.Filled.FileDownload,
+                        contentDescription = stringResource(R.string.settings_export_profile)
+                    )
+                }
+            }
             IconButton(onClick = onDelete) {
                 Icon(
                     imageVector = Icons.Filled.Delete,
@@ -323,7 +415,10 @@ private fun ServerEditScreen(
     profile: ServerProfile?,
     onDismiss: () -> Unit,
     onSave: (ServerProfile, ServerSecret?, (Boolean, String?) -> Unit) -> Unit,
-    onLoadSecret: suspend (ServerProfile) -> ServerSecret?
+    onLoadSecret: suspend (ServerProfile) -> ServerSecret?,
+    // Task 20.2: экспорт черновика профиля из формы (до первого подключения/блокировки).
+    onExportDraft: (ServerProfile, ServerSecret, (String?, String?) -> Unit) -> Unit,
+    onShowToast: (String) -> Unit
 ) {
     // Полностью блокируем системную кнопку «Назад»: форма не должна закрываться случайно.
     // Закрытие возможно только по кнопкам «Отмена» или «Сохранить».
@@ -806,6 +901,53 @@ private fun ServerEditScreen(
                         },
                         modifier = Modifier.fillMaxWidth()
                     )
+                }
+
+                // Task 20.2: экспорт текущего профиля в Downloads.
+                // Недоступен, пока залоченный секрет скрыт маской (keepExistingSecret),
+                // чтобы не раскрывать и не выгружать его в обход защиты.
+                OutlinedButton(
+                    onClick = {
+                        val port = portValue ?: return@OutlinedButton
+                        val draftProfile = ServerProfile(
+                            id = profile?.id ?: 0L,
+                            name = name.trim(),
+                            host = host.trim(),
+                            port = port,
+                            username = username.trim(),
+                            authType = authType,
+                            isLocked = false,
+                            createdAt = profile?.createdAt ?: System.currentTimeMillis()
+                        )
+                        val draftSecret: ServerSecret = when (authType) {
+                            AuthType.PASSWORD -> ServerSecret.Password(secret)
+                            AuthType.KEY -> ServerSecret.PrivateKey(
+                                privateKey = secret,
+                                passphrase = passphrase.ifEmpty { null }
+                            )
+                        }
+                        onExportDraft(draftProfile, draftSecret) { fileName, error ->
+                            val message = if (fileName != null) {
+                                context.getString(R.string.settings_export_success, fileName)
+                            } else {
+                                context.getString(
+                                    R.string.settings_export_error,
+                                    error ?: context.getString(R.string.settings_file_write_error)
+                                )
+                            }
+                            onShowToast(message)
+                        }
+                    },
+                    enabled = !isSaving && !keepExistingSecret && secretLoaded && formValid && secretValid,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.FileDownload,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.size(6.dp))
+                    Text(stringResource(R.string.settings_export_profile))
                 }
 
                 saveError?.let { error ->
