@@ -1,6 +1,9 @@
 package com.proxyssh.service.ssh
 
+import com.jcraft.jsch.Identity
 import com.jcraft.jsch.JSch
+import com.jcraft.jsch.JSchException
+import com.jcraft.jsch.KeyPair
 import com.jcraft.jsch.Session
 import com.jcraft.jsch.UserInfo
 import com.proxyssh.domain.models.AuthType
@@ -174,11 +177,13 @@ class SshTunnelManager(
     }
 
     private fun validateCredentials(profile: ServerProfile, secret: ServerSecret) {
-        require(HostValidator.isValidHost(profile.host)) {
+        // Task 13.2: обрезаем случайные пробелы/переносы строк из полей ввода,
+        // иначе JSch получит невалидный хост/логин и сервер отклонит подключение.
+        require(HostValidator.isValidHost(profile.host.trim())) {
             "Некорректный адрес SSH-сервера"
         }
         require(profile.port in 1..65535) { "Некорректный порт SSH-сервера" }
-        require(profile.username.isNotBlank()) { "Имя пользователя SSH не должно быть пустым" }
+        require(profile.username.trim().isNotEmpty()) { "Имя пользователя SSH не должно быть пустым" }
         when (profile.authType) {
             AuthType.PASSWORD -> {
                 require(secret is ServerSecret.Password) {
@@ -199,15 +204,27 @@ class SshTunnelManager(
 
     private fun createAndConnectSession(profile: ServerProfile, secret: ServerSecret): Session {
         val jsch = JSch()
+        // Task 13.2: нормализуем хост и логин, чтобы пробелы из формы не ломали подключение.
         val host = profile.host.trim()
+        val username = profile.username.trim()
         var createdSession: Session? = null
+        var addedIdentity: Identity? = null
         try {
             if (secret is ServerSecret.PrivateKey) {
                 val keyBytes = secret.privateKey.toByteArray(Charsets.UTF_8)
-                val passphraseBytes = secret.passphrase?.toByteArray(Charsets.UTF_8)
+                // Пустую passphrase считаем отсутствующей (как и делает UI для незашифрованных ключей).
+                val passphraseBytes = secret.passphrase
+                    ?.takeIf { it.isNotEmpty() }
+                    ?.toByteArray(Charsets.UTF_8)
                 try {
-                    // JSch принимает ключ и passphrase как ByteArray из памяти, без временных файлов.
-                    jsch.addIdentity(IDENTITY_NAME, keyBytes, null, passphraseBytes)
+                    // Task 13.2: сначала загружаем ключ через KeyPair.load в память,
+                    // проверяем тип/отпечаток и расшифровываем его при необходимости.
+                    val keyPair = loadPrivateKey(jsch, keyBytes, passphraseBytes)
+                    // В jsch 0.2.21 KeyPair не реализует Identity напрямую, поэтому оборачиваем
+                    // его тонким адаптером и передаём в JSch вместе с passphrase (всё в памяти).
+                    val identity = KeyPairIdentity(keyPair, IDENTITY_NAME)
+                    addedIdentity = identity
+                    jsch.addIdentity(identity, passphraseBytes)
                 } finally {
                     // Стираем промежуточные копии секрета после передачи в JSch.
                     keyBytes.fill(0)
@@ -215,7 +232,7 @@ class SshTunnelManager(
                 }
             }
 
-            val newSession = jsch.getSession(profile.username, host, profile.port)
+            val newSession = jsch.getSession(username, host, profile.port)
             createdSession = newSession
 
             // ВАЖНО (security): полноценной проверки host key пока нет, поэтому StrictHostKeyChecking
@@ -223,6 +240,8 @@ class SshTunnelManager(
             // собственный HostKeyRepository с pinning ключа сервера.
             newSession.setConfig("StrictHostKeyChecking", "no")
             newSession.setTimeout(connectTimeoutMs)
+            // Task 13.2: явный приоритет алгоритмов ключей (ED25519 первым) для клиента и сервера.
+            applyPreferredKeyAlgorithms(newSession)
             // Агрессивный keep-alive: при «тишине» 2 интервала (10 сек) JSch разорвёт мёртвую сессию,
             // после чего SshConnectionSupervisor инициирует переподключение.
             applyKeepAliveSettings(newSession)
@@ -244,18 +263,94 @@ class SshTunnelManager(
                 throw SshTunnelException("SSH-сессия не перешла в состояние connected")
             }
 
-            // После успешной авторизации убираем приватный ключ из identity-репозитория JSch.
-            if (secret is ServerSecret.PrivateKey) {
-                runCatching { jsch.removeIdentity(IDENTITY_NAME) }
-            }
             return newSession
         } catch (e: Exception) {
             runCatching { createdSession?.disconnect() }
-            if (secret is ServerSecret.PrivateKey) {
-                runCatching { jsch.removeIdentity(IDENTITY_NAME) }
+            throw e
+        } finally {
+            // После успешной авторизации (или ошибки) убираем приватный ключ из JSch
+            // и освобождаем его память, чтобы секрет не оставался в репозитории identity.
+            removeIdentityQuietly(jsch, addedIdentity)
+        }
+    }
+
+    /**
+     * Загружает приватный ключ в память через [KeyPair.load], логирует безопасные
+     * метаданные (тип и SHA256-отпечаток публичной части) и расшифровывает passphrase.
+     */
+    private fun loadPrivateKey(
+        jsch: JSch,
+        keyBytes: ByteArray,
+        passphraseBytes: ByteArray?
+    ): KeyPair {
+        val keyPair = try {
+            // Task 13.2: второй аргумент null — публичный ключ извлекается из приватного.
+            KeyPair.load(jsch, keyBytes, null)
+        } catch (e: JSchException) {
+            // Исходное сообщение JSch может содержать детали ключа — не пробрасываем его в текст.
+            throw SshTunnelException("Не удалось разобрать приватный SSH-ключ", e)
+        }
+        try {
+            // Тип и отпечаток публичной части безопасны для лога (приватные байты не выводятся).
+            AppLogger.i(
+                TAG,
+                "Приватный ключ загружен: тип=${keyPair.keyTypeString}, SHA256=${keyPair.fingerPrint}"
+            )
+            if (keyPair.isEncrypted) {
+                if (passphraseBytes == null) {
+                    throw SshTunnelException("Приватный ключ зашифрован, но passphrase не указана")
+                }
+                if (!keyPair.decrypt(passphraseBytes)) {
+                    throw SshTunnelException("Не удалось расшифровать приватный ключ: неверная passphrase")
+                }
+                AppLogger.i(TAG, "Приватный SSH-ключ расшифрован")
             }
+            return keyPair
+        } catch (e: Exception) {
+            // При ошибке сразу освобождаем частично загруженный ключ.
+            runCatching { keyPair.dispose() }
             throw e
         }
+    }
+
+    /** Удаляет ключ из identity-репозитория JSch и очищает его память. */
+    private fun removeIdentityQuietly(jsch: JSch, identity: Identity?) {
+        if (identity == null) return
+        // removeIdentity использует публичный blob, поэтому вызывается до clear().
+        runCatching { jsch.removeIdentity(identity) }
+        runCatching { identity.clear() }
+    }
+
+    /**
+     * Применяет приоритетный список алгоритмов ключей для клиентской аутентификации
+     * и проверки host key. Вынесено отдельно для проверки в unit-тестах.
+     */
+    internal fun applyPreferredKeyAlgorithms(jschSession: Session) {
+        // Клиентские ключи: ED25519, затем ECDSA и RSA (SHA-2 в приоритете).
+        jschSession.setConfig("PubkeyAcceptedAlgorithms", PREFERRED_KEY_ALGORITHMS)
+        // Ключи сервера: тот же приоритет, чтобы ED25519-host-key не игнорировался.
+        jschSession.setConfig("server_host_key", PREFERRED_KEY_ALGORITHMS)
+    }
+
+    /**
+     * Адаптер [KeyPair] -> [Identity]: в JSch 0.2.21 [KeyPair] не реализует [Identity],
+     * а `addIdentity(KeyPair, ...)` отсутствует. Адаптер позволяет передать уже
+     * загруженный и расшифрованный ключ в JSch без повторного парсинга.
+     */
+    private class KeyPairIdentity(
+        private val keyPair: KeyPair,
+        private val identityName: String
+    ) : Identity {
+        override fun setPassphrase(passphrase: ByteArray?): Boolean = keyPair.decrypt(passphrase)
+        override fun getPublicKeyBlob(): ByteArray = keyPair.publicKeyBlob
+        override fun getSignature(data: ByteArray): ByteArray = keyPair.getSignature(data)
+        override fun getSignature(data: ByteArray, algorithm: String?): ByteArray =
+            keyPair.getSignature(data, algorithm)
+        // Алгоритм ключа (например, ssh-ed25519) берётся из загруженного KeyPair.
+        override fun getAlgName(): String = keyPair.keyTypeString
+        override fun getName(): String = identityName
+        override fun isEncrypted(): Boolean = keyPair.isEncrypted
+        override fun clear() = keyPair.dispose()
     }
 
     /**
@@ -298,6 +393,12 @@ class SshTunnelManager(
         const val DEFAULT_CONNECT_TIMEOUT_MS = 15_000
         const val SERVER_ALIVE_INTERVAL_MS = 5_000
         const val SERVER_ALIVE_COUNT_MAX = 2
+
+        /** Task 13.2: приоритетный список алгоритмов ключей (ED25519 -> ECDSA -> RSA). */
+        internal const val PREFERRED_KEY_ALGORITHMS =
+            "ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521," +
+                "rsa-sha2-512,rsa-sha2-256,ssh-rsa"
+
         private const val IDENTITY_NAME = "proxyssh-key"
         private const val TAG = "SshTunnel"
     }

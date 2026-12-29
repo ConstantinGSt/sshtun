@@ -13,6 +13,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SshTunnelManagerTest {
@@ -68,6 +69,26 @@ class SshTunnelManagerTest {
         assertEquals(2, session.serverAliveCountMax)
         assertEquals(5_000, SshTunnelManager.SERVER_ALIVE_INTERVAL_MS)
         assertEquals(2, SshTunnelManager.SERVER_ALIVE_COUNT_MAX)
+    }
+
+    @Test
+    fun configuresPreferredKeyAlgorithmsWithEd25519First() {
+        val manager = SshTunnelManager()
+        // Сессия без connect(): проверяем только применение конфигурации алгоритмов ключей.
+        val session = JSch().getSession("tester", "127.0.0.1", 2222)
+
+        manager.applyPreferredKeyAlgorithms(session)
+
+        // ED25519 должен идти первым в обоих списках — и для клиентского ключа, и для host key.
+        assertEquals(
+            SshTunnelManager.PREFERRED_KEY_ALGORITHMS,
+            session.getConfig("PubkeyAcceptedAlgorithms")
+        )
+        assertEquals(
+            SshTunnelManager.PREFERRED_KEY_ALGORITHMS,
+            session.getConfig("server_host_key")
+        )
+        assertTrue(SshTunnelManager.PREFERRED_KEY_ALGORITHMS.startsWith("ssh-ed25519"))
     }
 
     @Test
