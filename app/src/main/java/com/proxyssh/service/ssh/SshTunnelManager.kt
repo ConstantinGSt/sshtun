@@ -278,7 +278,9 @@ class SshTunnelManager(
      * Загружает приватный ключ в память через [KeyPair.load], логирует безопасные
      * метаданные (тип и SHA256-отпечаток публичной части) и расшифровывает passphrase.
      */
-    private fun loadPrivateKey(
+    // Task 13.3: internal вместо private, чтобы unit-тест проверял реальный путь
+    // загрузки OpenSSH ED25519-ключа через KeyPair.load (без дублирования логики).
+    internal fun loadPrivateKey(
         jsch: JSch,
         keyBytes: ByteArray,
         passphraseBytes: ByteArray?
