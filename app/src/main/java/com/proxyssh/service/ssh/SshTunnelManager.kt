@@ -19,6 +19,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.bouncycastle.jce.provider.BouncyCastleProvider
+import java.security.Security
 
 /** Ошибка установки SSH-соединения или запуска локального SOCKS5-прокси. */
 class SshTunnelException(message: String, cause: Throwable? = null) : Exception(message, cause)
@@ -51,6 +53,9 @@ class SshTunnelManager(
         }
         require(localSocksPort in 1..65535) { "Некорректный порт локального SOCKS5-прокси" }
         require(connectTimeoutMs > 0) { "Таймаут подключения должен быть положительным" }
+        // Task 13.1: на Android < 13 нет реализации EdDSA в java.security,
+        // поэтому JSch пропускает ED25519-ключи без явного провайдера BouncyCastle.
+        ensureBouncyCastleProviderRegistered()
     }
 
     private val mutex = Mutex()
@@ -275,6 +280,19 @@ class SshTunnelManager(
     }
 
     companion object {
+        /**
+         * Идемпотентно регистрирует BouncyCastleProvider в глобальном списке JCA-провайдеров.
+         * Синхронизация защищает от гонки при одновременном создании нескольких менеджеров.
+         */
+        internal fun ensureBouncyCastleProviderRegistered() {
+            synchronized(SshTunnelManager::class.java) {
+                // Повторная регистрация не нужна и может создать дубликат/ошибку.
+                if (Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {
+                    Security.addProvider(BouncyCastleProvider())
+                }
+            }
+        }
+
         const val DEFAULT_SOCKS_HOST = "127.0.0.1"
         const val DEFAULT_SOCKS_PORT = 10808
         const val DEFAULT_CONNECT_TIMEOUT_MS = 15_000

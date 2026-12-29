@@ -96,8 +96,9 @@ android {
 
     packaging {
         resources {
-            // jsch и jspecify содержат одинаковый служебный OSGI-манифест в multi-release JAR.
-            excludes += "META-INF/versions/9/OSGI-INF/MANIFEST.MF"
+            // jsch, jspecify и bcprov-jdk18on дублируют служебный OSGI-манифест
+            // во всех версиях multi-release JAR (9, 11, 15, ...) — исключаем шаблоном.
+            excludes += "META-INF/versions/**/OSGI-INF/MANIFEST.MF"
         }
         // Task 7.2: в APK включаем только ARM ABI — .so для arm64-v8a (64-битные устройства)
         // и armeabi-v7a (32-битный userspace на Unisoc T606). Из AAR зависимости tun2socks
@@ -136,6 +137,10 @@ dependencies {
 
     // Офлайн GeoIP: чтение .mmdb (GeoLite2-Country / аналог).
     implementation(libs.maxmind.db)
+
+    // BouncyCastle: провайдер Ed25519 для Android < 13 (Task 13.1).
+    // Без него mwiede:jsch на старых Android молча пропускает ED25519-ключи.
+    implementation(libs.bouncycastle.bcprov)
 
     debugImplementation(libs.androidx.ui.tooling)
 

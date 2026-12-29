@@ -21,6 +21,8 @@ jsch = "0.2.21"
 tun2socks = "1.0.4"
 # Лёгкий ридер офлайн-базы GeoIP формата .mmdb.
 maxmindDb = "2.1.0"
+# BouncyCastle: криптопровайдер Ed25519 для Android < 13 (нет нативного EdDSA в java.security).
+bouncyCastle = "1.78.1"
 
 [libraries]
 # Базовые AndroidX-зависимости для минимального Compose-приложения.
@@ -49,6 +51,8 @@ jsch = { group = "com.github.mwiede", name = "jsch", version.ref = "jsch" }
 tun2socks = { group = "com.ooimi.library", name = "tun2socks", version.ref = "tun2socks" }
 # Ридер GeoLite2-Country.mmdb.
 maxmind-db = { group = "com.maxmind.db", name = "maxmind-db", version.ref = "maxmindDb" }
+# BouncyCastle (bcprov): поддержка Ed25519 в JSch на старых версиях Android.
+bouncycastle-bcprov = { group = "org.bouncycastle", name = "bcprov-jdk18on", version.ref = "bouncyCastle" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }
