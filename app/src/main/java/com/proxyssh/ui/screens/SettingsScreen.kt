@@ -74,6 +74,7 @@ import com.proxyssh.domain.models.AuthType
 import com.proxyssh.domain.models.ServerProfile
 import com.proxyssh.domain.models.ServerSecret
 import com.proxyssh.domain.validation.HostValidator
+import com.proxyssh.ui.locale.AppLanguage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -91,6 +92,9 @@ private const val MAX_KEY_FILE_BYTES = 128 * 1024
 @Composable
 fun SettingsScreen(
     state: SettingsUiState,
+    // Task 23.1: текущий язык и колбэк ручного переключения (мгновенно, без перезапуска).
+    currentLanguage: AppLanguage = AppLanguage.ENGLISH,
+    onLanguageSelected: (AppLanguage) -> Unit = {},
     onBack: () -> Unit,
     onSaveProfile: (ServerProfile, ServerSecret?, (Boolean, String?) -> Unit) -> Unit,
     onDeleteProfile: (ServerProfile, (String?) -> Unit) -> Unit,
@@ -128,7 +132,9 @@ fun SettingsScreen(
                             val message = if (success) {
                                 context.getString(R.string.settings_import_success, info.orEmpty())
                             } else {
-                                context.getString(R.string.settings_import_error, info.orEmpty())
+                                // info == null -> generic localized error; иначе показываем деталь.
+                                val detail = info ?: context.getString(R.string.error_invalid_profile_file)
+                                context.getString(R.string.settings_import_error, detail)
                             }
                             showToast(message)
                         }
@@ -196,6 +202,34 @@ fun SettingsScreen(
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
+            // Task 23.1: переключатель языка интерфейса.
+            // По умолчанию выбран язык системы (ru -> русский, иначе английский),
+            // ручной выбор сохраняется в SharedPreferences и применяется мгновенно.
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
+            ) {
+                Text(
+                    text = stringResource(R.string.settings_language_label),
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Medium
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = currentLanguage == AppLanguage.RUSSIAN,
+                        onClick = { onLanguageSelected(AppLanguage.RUSSIAN) },
+                        label = { Text(stringResource(R.string.settings_language_russian)) }
+                    )
+                    FilterChip(
+                        selected = currentLanguage == AppLanguage.ENGLISH,
+                        onClick = { onLanguageSelected(AppLanguage.ENGLISH) },
+                        label = { Text(stringResource(R.string.settings_language_english)) }
+                    )
+                }
+            }
+
             actionError?.let { error ->
                 Text(
                     text = error,
@@ -266,7 +300,7 @@ fun SettingsScreen(
                                             } else {
                                                 context.getString(
                                                     R.string.settings_export_error,
-                                                    error ?: context.getString(R.string.settings_file_write_error)
+                                                    resolveUiError(context, error)
                                                 )
                                             }
                                             showToast(message)
@@ -299,7 +333,9 @@ fun SettingsScreen(
                 TextButton(
                     onClick = {
                         profileToDelete = null
-                        onDeleteProfile(target) { error -> actionError = error }
+                        onDeleteProfile(target) { error ->
+                            actionError = error?.let { resolveUiError(context, it) }
+                        }
                     }
                 ) {
                     Text(
@@ -575,7 +611,9 @@ private fun ServerEditScreen(
                             if (success) {
                                 onDismiss()
                             } else {
-                                saveError = error ?: "Не удалось сохранить профиль"
+                                // ViewModel отдаёт null/сентинел — локализуем в UI по текущему языку.
+                                saveError = error?.let { resolveUiError(context, it) }
+                                    ?: context.getString(R.string.error_save_profile)
                             }
                         }
                     }
@@ -932,7 +970,7 @@ private fun ServerEditScreen(
                             } else {
                                 context.getString(
                                     R.string.settings_export_error,
-                                    error ?: context.getString(R.string.settings_file_write_error)
+                                    resolveUiError(context, error)
                                 )
                             }
                             onShowToast(message)
@@ -960,6 +998,20 @@ private fun ServerEditScreen(
 
             }
         }
+}
+
+/**
+ * Преобразует сентинел/сообщение об ошибке в локализованный текст для UI.
+ *
+ * Почему сентинелы, а не строки из ViewModel: ViewModel не знает о текущей локали Compose,
+ * поэтому UI маппит коды ошибок на stringResource/getString() текущего языка.
+ */
+private fun resolveUiError(context: Context, error: String?): String = when (error) {
+    null -> context.getString(R.string.settings_file_write_error)
+    SettingsViewModel.ERROR_DELETE_PROFILE -> context.getString(R.string.error_delete_profile)
+    SettingsViewModel.ERROR_EXPORT_LOCKED -> context.getString(R.string.error_export_locked)
+    SettingsViewModel.ERROR_SECRET_NOT_FOUND -> context.getString(R.string.error_secret_not_found)
+    else -> error.ifBlank { context.getString(R.string.settings_file_write_error) }
 }
 
 /** Исключение для превышения лимита размера файла ключа (без раскрытия содержимого). */

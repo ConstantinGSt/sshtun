@@ -25,6 +25,7 @@ import com.proxyssh.service.network.TunnelDiagnostics
 import com.proxyssh.service.network.TunnelDiagnosticsState
 import com.proxyssh.service.ssh.SshConnectionSupervisor
 import com.proxyssh.service.ssh.SshTunnelManager
+import com.proxyssh.ui.locale.LanguageManager
 import com.proxyssh.util.AppLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -370,7 +371,7 @@ class SshVpnService : VpnService() {
     private fun establishTunInterface(router: GeoIpRouter): ParcelFileDescriptor? {
         AppLogger.i(TAG, "Настройка VpnService.Builder: MTU=${HevSocks5TunnelEngine.DEFAULT_MTU}, DNS=$DNS_SERVER, маршруты без RU/IR")
         val builder = Builder()
-            .setSession(getString(R.string.app_name))
+            .setSession(LanguageManager.localizedContext(this).getString(R.string.app_name))
             .setMtu(HevSocks5TunnelEngine.DEFAULT_MTU)
             // Виртуальные адреса внутри TUN (пакетов от них ждёт tun2socks).
             .addAddress(VPN_ADDRESS_V4, VPN_ADDRESS_V4_PREFIX)
@@ -526,10 +527,12 @@ class SshVpnService : VpnService() {
         if (manager.getNotificationChannel(NOTIFICATION_CHANNEL_ID) != null) return
         val channel = NotificationChannel(
             NOTIFICATION_CHANNEL_ID,
-            getString(R.string.vpn_notification_channel),
+            LanguageManager.localizedContext(this).getString(R.string.vpn_notification_channel),
             NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = getString(R.string.vpn_notification_channel_description)
+            // Внутри apply `this` — это NotificationChannel, поэтому явно берём контекст сервиса.
+            description = LanguageManager.localizedContext(this@SshVpnService)
+                .getString(R.string.vpn_notification_channel_description)
             setShowBadge(false)
         }
         manager.createNotificationChannel(channel)
@@ -558,8 +561,8 @@ class SshVpnService : VpnService() {
 
         return NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_vpn_notification)
-            .setContentTitle(getString(R.string.vpn_notification_title))
-            .setContentText(getString(status.labelRes()))
+            .setContentTitle(LanguageManager.localizedContext(this).getString(R.string.vpn_notification_title))
+            .setContentText(LanguageManager.localizedContext(this).getString(status.labelRes()))
             .setContentIntent(contentPendingIntent)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -567,7 +570,7 @@ class SshVpnService : VpnService() {
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .addAction(
                 R.drawable.ic_vpn_notification,
-                getString(R.string.vpn_notification_disconnect),
+                LanguageManager.localizedContext(this).getString(R.string.vpn_notification_disconnect),
                 disconnectPendingIntent
             )
             .build()

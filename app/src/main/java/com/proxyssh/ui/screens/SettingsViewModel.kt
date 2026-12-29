@@ -64,7 +64,13 @@ class SettingsViewModel(
             val result = runCatching {
                 repository.saveProfile(profile, secret?.encode())
             }
-            onResult(result.isSuccess, result.exceptionOrNull()?.let { "Не удалось сохранить профиль" })
+            // Текст ошибки для UI не хардкодим на русском: UI подставит локализованный fallback.
+            // Деталь ошибки остаётся в исключении/логе, но не показывается пользователю напрямую.
+            val error = result.exceptionOrNull()?.let { /* generic */ null }
+            if (result.isFailure) {
+                AppLogger.w("SettingsViewModel", "Ошибка сохранения профиля: ${result.exceptionOrNull()?.message}")
+            }
+            onResult(result.isSuccess, error)
         }
     }
 
@@ -72,7 +78,13 @@ class SettingsViewModel(
     fun deleteProfile(profile: ServerProfile, onResult: (String?) -> Unit) {
         viewModelScope.launch {
             val result = runCatching { repository.deleteProfile(profile.id) }
-            onResult(result.exceptionOrNull()?.let { "Не удалось удалить профиль" })
+            if (result.isFailure) {
+                AppLogger.w("SettingsViewModel", "Ошибка удаления профиля: ${result.exceptionOrNull()?.message}")
+                // null зарезервирован под "успех" в этом колбэке, поэтому отдаём сентинел.
+                onResult(ERROR_DELETE_PROFILE)
+            } else {
+                onResult(null)
+            }
         }
     }
 
@@ -113,7 +125,8 @@ class SettingsViewModel(
                 onFailure = { error ->
                     // В лог не попадут ни секрет, ни адрес: сообщение содержит только причину.
                     AppLogger.w("SettingsViewModel", "Ошибка импорта профиля: ${error.message}")
-                    onResult(false, error.message ?: "Некорректный файл профиля")
+                    // null -> UI подставит локализованное "Некорректный файл профиля/Invalid profile file".
+                    onResult(false, null)
                 }
             )
         }
@@ -128,9 +141,10 @@ class SettingsViewModel(
     fun exportProfile(profile: ServerProfile, onResult: (String?, String?) -> Unit) {
         viewModelScope.launch {
             val result = runCatching {
-                check(!profile.isLocked) { "Экспорт заблокированного секрета запрещён" }
+                // Сентинелы (не UI-текст): UI маппит их на локализованные строки.
+                check(!profile.isLocked) { ERROR_EXPORT_LOCKED }
                 val rawSecret = repository.getSecret(profile.id)
-                    ?: throw IllegalStateException("Секрет профиля не найден")
+                    ?: throw IllegalStateException(ERROR_SECRET_NOT_FOUND)
                 val secret = ServerSecret.decode(rawSecret)
                 exportInternal(profile, secret)
             }
@@ -141,7 +155,7 @@ class SettingsViewModel(
                 },
                 onFailure = { error ->
                     AppLogger.w("SettingsViewModel", "Ошибка экспорта профиля: ${error.message}")
-                    onResult(null, error.message ?: "Не удалось экспортировать профиль")
+                    onResult(null, error.message)
                 }
             )
         }
@@ -165,7 +179,7 @@ class SettingsViewModel(
                 },
                 onFailure = { error ->
                     AppLogger.w("SettingsViewModel", "Ошибка экспорта черновика профиля: ${error.message}")
-                    onResult(null, error.message ?: "Не удалось экспортировать профиль")
+                    onResult(null, error.message)
                 }
             )
         }
@@ -200,6 +214,11 @@ class SettingsViewModel(
     }
 
     companion object {
+        // Сентинелы ошибок (не показываются напрямую): UI сопоставляет их с локализованными строками.
+        const val ERROR_DELETE_PROFILE = "ERR_DELETE_PROFILE"
+        const val ERROR_EXPORT_LOCKED = "ERR_EXPORT_LOCKED"
+        const val ERROR_SECRET_NOT_FOUND = "ERR_SECRET_NOT_FOUND"
+
         /** Создаёт фабрику ViewModel с реальным репозиторием Room + Keystore. */
         fun provideFactory(context: Context): ViewModelProvider.Factory {
             val appContext = context.applicationContext

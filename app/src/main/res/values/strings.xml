@@ -1,90 +1,105 @@
 <resources>
     <string name="app_name">ProxySSH</string>
 
-    <!-- Главный экран (Task 3.1). -->
-    <string name="main_no_servers">Нет профилей</string>
-    <string name="main_select_profile">Выбрать профиль сервера</string>
-    <string name="main_settings">Настройки</string>
-    <string name="main_status_label">Статус туннеля</string>
-    <string name="main_host_label">Текущий сервер</string>
-    <string name="main_session_label">Время сессии</string>
+    <!-- Main screen (Task 3.1). -->
+    <string name="main_no_servers">No profiles</string>
+    <string name="main_select_profile">Select server profile</string>
+    <string name="main_settings">Settings</string>
+    <string name="main_status_label">Tunnel status</string>
+    <string name="main_host_label">Current server</string>
+    <string name="main_session_label">Session time</string>
 
-    <!-- Состояния соединения. -->
-    <string name="status_disconnected">Отключено</string>
-    <string name="status_connecting">Подключение…</string>
-    <string name="status_connected">Подключено</string>
-    <string name="status_reconnecting">Переподключение…</string>
+    <!-- Connection statuses. -->
+    <string name="status_disconnected">Disconnected</string>
+    <string name="status_connecting">Connecting…</string>
+    <string name="status_connected">Connected</string>
+    <string name="status_reconnecting">Reconnecting…</string>
 
-    <!-- Экран серверов (Task 3.2). -->
-    <string name="settings_title">Серверы</string>
-    <string name="settings_back">Назад</string>
-    <string name="settings_add">Добавить сервер</string>
-    <string name="settings_empty">Профили серверов не добавлены. Нажмите «+», чтобы создать первый.</string>
-    <string name="settings_delete">Удалить профиль</string>
-    <string name="settings_delete_title">Удалить профиль?</string>
-    <string name="settings_delete_message">Профиль «%1$s» и его зашифрованный секрет будут удалены безвозвратно.</string>
-    <string name="settings_locked_badge">Секрет зашифрован</string>
-    <string name="settings_cancel">Отмена</string>
-    <string name="settings_save">Сохранить</string>
-    <string name="settings_new_title">Новый сервер</string>
-    <string name="settings_edit_title">Редактирование сервера</string>
-    <string name="settings_name_label">Название профиля (необязательно)</string>
-    <string name="settings_host_label">Адрес сервера (IPv4, IPv6 или домен)</string>
-    <string name="settings_port_label">Порт (1–65535)</string>
-    <string name="settings_username_label">Логин</string>
-    <string name="settings_auth_type_label">Аутентификация</string>
-    <string name="settings_auth_password">Пароль</string>
-    <string name="settings_auth_key">Приватный ключ</string>
-    <string name="settings_password_label">Пароль</string>
-    <string name="settings_new_password_label">Новый пароль</string>
-    <string name="settings_key_label">Приватный SSH-ключ</string>
-    <string name="settings_new_key_label">Новый приватный SSH-ключ</string>
-    <string name="settings_passphrase_label">Passphrase (необязательно)</string>
-    <string name="settings_paste_clipboard">Вставить из буфера</string>
-    <string name="settings_load_file">Загрузить из файла</string>
-    <string name="settings_locked_mask">•••••••• (Зашифровано)</string>
-    <string name="settings_locked_hint">Секрет заблокирован после первого успешного подключения. Просмотр недоступен.</string>
-    <string name="settings_overwrite_secret">Перезаписать секрет</string>
-    <string name="settings_keep_secret_hint">Оставьте поле пустым, чтобы сохранить текущий секрет.</string>
-    <string name="settings_new_secret_replaces_hint">Новое значение полностью заменит текущий секрет.</string>
-    <string name="settings_key_loaded">Ключ загружен из файла</string>
-    <string name="settings_key_read_error">Не удалось прочитать файл ключа</string>
-    <string name="settings_key_too_large">Файл ключа слишком большой</string>
-    <string name="settings_validation_host">Некорректный адрес: нужен IPv4, IPv6 или домен</string>
-    <string name="settings_validation_port">Порт должен быть числом от 1 до 65535</string>
-    <string name="settings_validation_username">Введите логин</string>
-    <string name="settings_validation_secret">Введите пароль или приватный ключ</string>
-    <string name="settings_required">Обязательное поле</string>
-    <string name="settings_show_password">Показать пароль</string>
-    <string name="settings_hide_password">Скрыть пароль</string>
+    <!-- Servers screen (Task 3.2). -->
+    <string name="settings_title">Servers</string>
+    <string name="settings_back">Back</string>
+    <string name="settings_add">Add server</string>
+    <string name="settings_empty">No server profiles yet. Tap "+" to create the first one.</string>
+    <string name="settings_delete">Delete profile</string>
+    <string name="settings_delete_title">Delete profile?</string>
+    <string name="settings_delete_message">Profile "%1$s" and its encrypted secret will be permanently deleted.</string>
+    <string name="settings_locked_badge">Secret encrypted</string>
+    <string name="settings_cancel">Cancel</string>
+    <string name="settings_save">Save</string>
+    <string name="settings_new_title">New server</string>
+    <string name="settings_edit_title">Edit server</string>
+    <string name="settings_name_label">Profile name (optional)</string>
+    <string name="settings_host_label">Server address (IPv4, IPv6, or domain)</string>
+    <string name="settings_port_label">Port (1–65535)</string>
+    <string name="settings_username_label">Username</string>
+    <string name="settings_auth_type_label">Authentication</string>
+    <string name="settings_auth_password">Password</string>
+    <string name="settings_auth_key">Private key</string>
+    <string name="settings_password_label">Password</string>
+    <string name="settings_new_password_label">New password</string>
+    <string name="settings_key_label">Private SSH key</string>
+    <string name="settings_new_key_label">New private SSH key</string>
+    <string name="settings_passphrase_label">Passphrase (optional)</string>
+    <string name="settings_paste_clipboard">Paste from clipboard</string>
+    <string name="settings_load_file">Load from file</string>
+    <string name="settings_locked_mask">•••••••• (Encrypted)</string>
+    <string name="settings_locked_hint">The secret is locked after the first successful connection. Viewing is not available.</string>
+    <string name="settings_overwrite_secret">Overwrite secret</string>
+    <string name="settings_keep_secret_hint">Leave the field empty to keep the current secret.</string>
+    <string name="settings_new_secret_replaces_hint">The new value will completely replace the current secret.</string>
+    <string name="settings_key_loaded">Key loaded from file</string>
+    <string name="settings_key_read_error">Could not read the key file</string>
+    <string name="settings_key_too_large">The key file is too large</string>
+    <string name="settings_validation_host">Invalid address: use an IPv4, IPv6, or domain name</string>
+    <string name="settings_validation_port">Port must be a number from 1 to 65535</string>
+    <string name="settings_validation_username">Enter a username</string>
+    <string name="settings_validation_secret">Enter a password or a private key</string>
+    <string name="settings_required">Required field</string>
+    <string name="settings_show_password">Show password</string>
+    <string name="settings_hide_password">Hide password</string>
     <string name="settings_host_port_format">%1$s:%2$d</string>
 
-    <!-- Уведомление VPN-сервиса (Task 5.3). -->
-    <string name="vpn_notification_channel">VPN-туннель</string>
-    <string name="vpn_notification_channel_description">Статус SSH VPN-подключения</string>
+    <!-- Language switcher (Task 23.1). -->
+    <string name="settings_language_label">Language / Язык</string>
+    <string name="settings_language_english">English</string>
+    <string name="settings_language_russian">Русский</string>
+
+    <!-- VPN service notification (Task 5.3). -->
+    <string name="vpn_notification_channel">VPN tunnel</string>
+    <string name="vpn_notification_channel_description">SSH VPN connection status</string>
     <string name="vpn_notification_title">ProxySSH</string>
-    <string name="vpn_notification_disconnect">Отключить</string>
-    <string name="vpn_permission_denied">Разрешение VPN не получено</string>
+    <string name="vpn_notification_disconnect">Disconnect</string>
+    <string name="vpn_permission_denied">VPN permission was not granted</string>
 
-    <!-- Логи (Task 9.2). -->
-    <string name="main_clear_log">Очистить лог</string>
-    <string name="main_log_cleared">Лог очищен</string>
-    <!-- Окно логов на главном экране (Task 9.3). -->
-    <string name="main_copy_log">Скопировать лог</string>
-    <string name="main_log_title">Логи подключения</string>
-    <string name="main_log_empty">Логов пока нет</string>
-    <string name="main_log_copied">Лог скопирован</string>
-    <!-- Диагностика связи (Task 18.2). -->
-    <string name="main_run_diagnostics">Тест связи (Ping)</string>
-    <string name="main_diagnostics_running">Проверка связи…</string>
+    <!-- Logs (Task 9.2). -->
+    <string name="main_clear_log">Clear log</string>
+    <string name="main_log_cleared">Log cleared</string>
+    <!-- Log panel on main screen (Task 9.3). -->
+    <string name="main_copy_log">Copy log</string>
+    <string name="main_log_title">Connection logs</string>
+    <string name="main_log_empty">No logs yet</string>
+    <string name="main_log_copied">Log copied</string>
+    <!-- Connectivity diagnostics (Task 18.2). -->
+    <string name="main_run_diagnostics">Test connection (Ping)</string>
+    <string name="main_diagnostics_running">Checking connection…</string>
 
-    <!-- Экспорт/импорт профиля в файл (Task 20.2). -->
-    <string name="settings_import_profile">Импорт профиля из файла</string>
-    <string name="settings_export_profile">Экспортировать профиль в Downloads</string>
-    <string name="settings_import_success">Профиль импортирован: %1$s</string>
-    <string name="settings_import_error">Не удалось импортировать профиль: %1$s</string>
-    <string name="settings_export_success">Профиль экспортирован: %1$s</string>
-    <string name="settings_export_error">Не удалось экспортировать профиль: %1$s</string>
-    <string name="settings_file_read_error">ошибка чтения файла</string>
-    <string name="settings_file_write_error">ошибка записи файла</string>
+    <!-- Profile export/import (Task 20.2). -->
+    <string name="settings_import_profile">Import profile from file</string>
+    <string name="settings_export_profile">Export profile to Downloads</string>
+    <string name="settings_import_success">Profile imported: %1$s</string>
+    <string name="settings_import_error">Could not import profile: %1$s</string>
+    <string name="settings_export_success">Profile exported: %1$s</string>
+    <string name="settings_export_error">Could not export profile: %1$s</string>
+    <string name="settings_file_read_error">file read error</string>
+    <string name="settings_file_write_error">file write error</string>
+
+    <!-- Generic UI errors (Task 23.1). -->
+    <string name="error_save_profile">Could not save profile</string>
+    <string name="error_delete_profile">Could not delete profile</string>
+    <string name="error_invalid_profile_file">Invalid profile file</string>
+    <string name="error_export_locked">Export of a locked secret is not allowed</string>
+    <string name="error_secret_not_found">Profile secret not found</string>
+    <string name="error_no_profile_selected">No profile selected</string>
+    <string name="error_select_profile_first">Select or create a server profile first</string>
+    <string name="error_connection_already_active">Connection is already in progress</string>
 </resources>

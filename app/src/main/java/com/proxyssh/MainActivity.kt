@@ -10,21 +10,25 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModelProvider
 import com.proxyssh.domain.models.ConnectionStatus
 import com.proxyssh.service.vpn.SshVpnService
-import com.proxyssh.util.AppLogger
+import com.proxyssh.ui.locale.LanguageManager
 import com.proxyssh.ui.screens.MainScreen
 import com.proxyssh.ui.screens.MainViewModel
 import com.proxyssh.ui.screens.SettingsScreen
 import com.proxyssh.ui.screens.SettingsViewModel
 import com.proxyssh.ui.theme.ProxySshTheme
+import com.proxyssh.util.AppLogger
 
 // Точка входа: связывает Compose-экраны с ViewModel главного экрана и экрана серверов.
 class MainActivity : ComponentActivity() {
@@ -52,9 +56,11 @@ class MainActivity : ComponentActivity() {
         } else {
             // Пользователь отказал или система вернула отказ — VPN не запустится.
             AppLogger.w("MainActivity", "VPN-разрешение не получено (resultCode=${result.resultCode})")
+            // Берём строку из локализованного контекста, чтобы Toast уважал выбранный язык UI.
+            val localized = LanguageManager.localizedContext(this)
             android.widget.Toast.makeText(
-                this,
-                getString(R.string.vpn_permission_denied),
+                localized,
+                localized.getString(R.string.vpn_permission_denied),
                 android.widget.Toast.LENGTH_SHORT
             ).show()
         }
@@ -67,6 +73,8 @@ class MainActivity : ComponentActivity() {
         // Резервная установка crash handler (основная — в ProxySshApplication, Task 11.2).
         AppLogger.installCrashHandler()
         AppLogger.i("MainActivity", "Activity создана, файловый лог инициализирован")
+        // Инициализируем язык до setContent, чтобы первый кадр уже был на нужной локали.
+        LanguageManager.init(applicationContext)
         viewModel = ViewModelProvider(
             this,
             MainViewModel.provideFactory(applicationContext)
@@ -79,45 +87,58 @@ class MainActivity : ComponentActivity() {
         requestNotificationPermissionIfNeeded()
 
         setContent {
-            ProxySshTheme {
-                // Простая навигация между главным экраном и экраном серверов.
-                var showSettings by rememberSaveable { mutableStateOf(false) }
-                if (showSettings) {
-                    val settingsState by settingsViewModel.uiState.collectAsState()
-                    SettingsScreen(
-                        state = settingsState,
-                        onBack = { showSettings = false },
-                        onSaveProfile = settingsViewModel::saveProfile,
-                        onDeleteProfile = settingsViewModel::deleteProfile,
-                        onLoadSecret = settingsViewModel::loadSecretForEditing,
-                        // Task 20.2: импорт/экспорт JSON-профилей (.proxyssh.json).
-                        onImportProfile = settingsViewModel::importProfile,
-                        onExportProfile = settingsViewModel::exportProfile,
-                        onExportDraft = settingsViewModel::exportDraft
-                    )
-                } else {
-                    val state by viewModel.uiState.collectAsState()
-                    MainScreen(
-                        state = state,
-                        onProfileSelected = viewModel::onProfileSelected,
-                        // Подключение требует системного согласия VpnService.prepare(),
-                        // отключение отправляет ACTION_DISCONNECT в сервис.
-                        onToggleConnection = {
-                            if (state.connectionStatus == ConnectionStatus.DISCONNECTED) {
-                                state.selectedProfile?.let { prepareAndConnect(it.id) }
-                            } else {
-                                stopVpnService()
-                            }
-                        },
-                        onSettingsClick = { showSettings = true },
-                        // Task 9.2: очистка буфера логов и файла ProxySSH_session.log в Downloads.
-                        onClearLog = {
-                            AppLogger.clear()
-                            AppLogger.i("MainActivity", "Лог очищен пользователем")
-                        },
-                        // Task 18.2: ручной запуск диагностики связи через туннель.
-                        onRunDiagnostics = viewModel::runDiagnostics
-                    )
+            // Наблюдаем выбранный язык: при смене пересоздаём локализованный контекст и
+            // провайдим его в Compose — stringResource() мгновенно берёт новые строки без перезапуска.
+            val appLanguage by LanguageManager.language.collectAsState()
+            val localizedContext = remember(appLanguage) {
+                LanguageManager.localizedContext(this@MainActivity, appLanguage)
+            }
+
+            CompositionLocalProvider(LocalContext provides localizedContext) {
+                ProxySshTheme {
+                    // Простая навигация между главным экраном и экраном серверов.
+                    var showSettings by rememberSaveable { mutableStateOf(false) }
+                    if (showSettings) {
+                        val settingsState by settingsViewModel.uiState.collectAsState()
+                        SettingsScreen(
+                            state = settingsState,
+                            currentLanguage = appLanguage,
+                            onLanguageSelected = { selected ->
+                                LanguageManager.setLanguage(applicationContext, selected)
+                            },
+                            onBack = { showSettings = false },
+                            onSaveProfile = settingsViewModel::saveProfile,
+                            onDeleteProfile = settingsViewModel::deleteProfile,
+                            onLoadSecret = settingsViewModel::loadSecretForEditing,
+                            // Task 20.2: импорт/экспорт JSON-профилей (.proxyssh.json).
+                            onImportProfile = settingsViewModel::importProfile,
+                            onExportProfile = settingsViewModel::exportProfile,
+                            onExportDraft = settingsViewModel::exportDraft
+                        )
+                    } else {
+                        val state by viewModel.uiState.collectAsState()
+                        MainScreen(
+                            state = state,
+                            onProfileSelected = viewModel::onProfileSelected,
+                            // Подключение требует системного согласия VpnService.prepare(),
+                            // отключение отправляет ACTION_DISCONNECT в сервис.
+                            onToggleConnection = {
+                                if (state.connectionStatus == ConnectionStatus.DISCONNECTED) {
+                                    state.selectedProfile?.let { prepareAndConnect(it.id) }
+                                } else {
+                                    stopVpnService()
+                                }
+                            },
+                            onSettingsClick = { showSettings = true },
+                            // Task 9.2: очистка буфера логов и файла ProxySSH_session.log в Downloads.
+                            onClearLog = {
+                                AppLogger.clear()
+                                AppLogger.i("MainActivity", "Лог очищен пользователем")
+                            },
+                            // Task 18.2: ручной запуск диагностики связи через туннель.
+                            onRunDiagnostics = viewModel::runDiagnostics
+                        )
+                    }
                 }
             }
         }
