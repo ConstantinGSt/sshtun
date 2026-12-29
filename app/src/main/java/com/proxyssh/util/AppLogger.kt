@@ -158,15 +158,28 @@ object AppLogger {
 
     /**
      * Best-effort ожидание записи всех уже поставленных лог-строк в файл.
-     * Используется только при фатальном краше, чтобы не потерять последнюю ошибку.
+     * Используется при фатальном краше и для диагностики нативного краша (Task 16.1):
+     * если процесс упадёт сразу после JNI-вызова, строки уже будут в ProxySSH_log.txt.
+     *
+     * @param timeoutMs максимальное время ожидания; по истечении просто возвращаемся.
      */
-    private fun flushFileExecutorBlocking() {
+    fun flushFileLog(timeoutMs: Long = 2_000L) {
         try {
             // no-op задача выполняется после всех предыдущих write-задач (single-thread executor).
-            fileExecutor.submit { }.get(2, TimeUnit.SECONDS)
+            // Это гарантирует, что все append-задачи, поставленные до вызова, уже отработали.
+            fileExecutor.submit { }.get(timeoutMs, TimeUnit.MILLISECONDS)
         } catch (_: Throwable) {
             // Если не успели — это best-effort; in-memory лог уже обновлён.
         }
+    }
+
+    /**
+     * Best-effort ожидание записи всех уже поставленных лог-строк в файл.
+     * Используется только при фатальном краше, чтобы не потерять последнюю ошибку.
+     */
+    private fun flushFileExecutorBlocking() {
+        // Делегируем в публичный flush с тем же таймаутом 2 секунды.
+        flushFileLog(2_000L)
     }
 
     /** Добавляет информационное сообщение с тегом компонента. */

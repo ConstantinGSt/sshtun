@@ -57,6 +57,11 @@ internal class Tun2SocksEngine(
 
             val proxyUrl = "socks5://$socksHost:$socksPort"
             val device = "fd://$tunFd"
+            // Task 16.1: gomobile-мост падает с SIGSEGV/SIGABRT, если в Go-структуру Key
+            // передать null вместо строки. Поэтому ЯВНО инициализируем ВСЕ строковые поля класса
+            // engine.Key (подтверждено javap -p): proxy, restAPI, device, logLevel, interface,
+            // tcpSendBufferSize, tcpReceiveBufferSize. Неиспользуемые получают пустую строку "".
+            // Альтернатива — генерация Key через конструктор с параметрами, но в AAR его нет.
             val key = Key().apply {
                 // MTU должен совпадать с MTU, заданным в VpnService.Builder.
                 setMTU(mtu.toLong())
@@ -64,28 +69,40 @@ internal class Tun2SocksEngine(
                 setProxy(proxyUrl)
                 // Формат fd://<num> разбирает parseDevice() из xjasonlyu/tun2socks (gomobile binding).
                 setDevice(device)
-                // Уровень info нужен для диагностики Шага 6/6 (Task 14.1); трафик/секреты не логируются.
+                // Task 16.1: уровень "warning" снижает объём нативного лога и риск лишнего шума.
                 setLogLevel(logLevel)
-                // Снижает число переполнений буфера приема на мобильных сетях.
+                // Неиспользуемые строковые поля: строго "" вместо null (иначе SIGSEGV в JNI).
+                setInterface("")
+                setRestAPI("")
+                setTCPSendBufferSize("")
+                setTCPReceiveBufferSize("")
+                // tcpModerateReceiveBuffer в Key — boolean, снижает переполнения буфера на мобильных сетях.
                 setTCPModerateReceiveBuffer(true)
             }
 
-            // Детальный лог перед Engine.insert: проверяем, что в нативный движок уходят
-            // именно fd://..., socks5://127.0.0.1:10808 и MTU 1500 (Task 14.1).
+            // Task 16.1: построчное логирование перед JNI-вызовом с принудительным flush в файл,
+            // чтобы при нативном краше в Downloads/ProxySSH_log.txt осталась последняя строка.
             AppLogger.i(
                 TAG,
-                "tun2socks: Engine.insert(key) -> device=$device, proxy=$proxyUrl, mtu=$mtu, logLevel=$logLevel"
+                "tun2socks: [1/3] перед Engine.insert(key): device=$device, proxy=$proxyUrl, mtu=$mtu, " +
+                    "logLevel=$logLevel, interface=\"\", restAPI=\"\", tcpSendBufferSize=\"\", " +
+                    "tcpReceiveBufferSize=\"\", tcpModerateReceiveBuffer=true"
             )
+            AppLogger.flushFileLog()
             try {
                 // Сначала регистрируем конфигурацию, затем стартуем глобальный движок.
                 Engine.insert(key)
+                // Task 16.1: отметка между insert и start — видно, если краш произошёл в start().
+                AppLogger.i(TAG, "tun2socks: [2/3] Engine.insert(key) выполнен, перед вызовом Engine.start()")
+                AppLogger.flushFileLog()
                 Engine.start()
                 started = true
                 // Лог сразу после Engine.start: подтверждает успешный запуск нативного движка.
                 AppLogger.i(
                     TAG,
-                    "tun2socks: Engine.start() успешно -> device=$device, proxy=$proxyUrl, mtu=$mtu"
+                    "tun2socks: [3/3] Engine.start() успешно -> device=$device, proxy=$proxyUrl, mtu=$mtu"
                 )
+                AppLogger.flushFileLog()
             } catch (t: Throwable) {
                 // Не помечаем как started: владелец fd (SshVpnService) решит, как его закрыть.
                 // Ошибка пробрасывается наверх, чтобы сервис залогировал причину и сделал cleanup.
@@ -126,6 +143,7 @@ internal class Tun2SocksEngine(
         const val DEFAULT_MTU = 1500
         const val DEFAULT_SOCKS_HOST = "127.0.0.1"
         const val DEFAULT_SOCKS_PORT = 10808
-        const val DEFAULT_LOG_LEVEL = "info"
+        // Task 16.1: "warning" вместо "info" — меньше нативного шума при диагностике Шага 6/6.
+        const val DEFAULT_LOG_LEVEL = "warning"
     }
 }
