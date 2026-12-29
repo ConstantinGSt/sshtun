@@ -45,6 +45,15 @@ android {
     // ВАЖНО (безопасность): release.jks и keystore.properties находятся в .gitignore.
     // Утечка ключа/паролей позволит злоумышленнику подписывать поддельные обновления.
     signingConfigs {
+        // Task 19.1: явно включаем v1+v2 и для debug-сборки, чтобы установщики
+        // китайских прошивок Android 13 (Cyber 13 Pro) принимали APK.
+        // Используется стандартный debug-ключ AGP (не release-секрет).
+        getByName("debug") {
+            enableV1Signing = true
+            enableV2Signing = true
+            enableV3Signing = false
+            enableV4Signing = false
+        }
         create("release") {
             if (keystorePropertiesFile.exists()) {
                 // storeFile указывается относительно корня проекта (файл тоже gitignored).
@@ -66,6 +75,10 @@ android {
     }
 
     buildTypes {
+        debug {
+            // Привязываем явно настроенный debug signingConfig (v1 + v2).
+            signingConfig = signingConfigs.getByName("debug")
+        }
         release {
             // R8 отключён на этапе инициализации; включим при подготовке релиза.
             isMinifyEnabled = false
