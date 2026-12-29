@@ -14,7 +14,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -43,7 +43,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -66,7 +65,6 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.ui.window.Dialog
 import com.proxyssh.R
 import com.proxyssh.domain.models.AuthType
 import com.proxyssh.domain.models.ServerProfile
@@ -100,7 +98,19 @@ fun SettingsScreen(
     var profileToDelete by remember { mutableStateOf<ServerProfile?>(null) }
     var actionError by remember { mutableStateOf<String?>(null) }
 
-    // Системная кнопка «Назад» возвращает на главный экран.
+    // Task 15.1: форма редактирования — отдельный полноэкранный экран, а не Dialog.
+    // Пока форма открыта, список и его BackHandler не композируются.
+    if (showEditor) {
+        ServerEditScreen(
+            profile = editingProfile,
+            onDismiss = { showEditor = false },
+            onSave = onSaveProfile,
+            onLoadSecret = onLoadSecret
+        )
+        return
+    }
+
+    // Системная кнопка «Назад» возвращает на главный экран (только для списка).
     BackHandler(onBack = onBack)
 
     Scaffold(
@@ -188,15 +198,6 @@ fun SettingsScreen(
                 }
             }
         }
-    }
-
-    if (showEditor) {
-        ServerEditDialog(
-            profile = editingProfile,
-            onDismiss = { showEditor = false },
-            onSave = onSaveProfile,
-            onLoadSecret = onLoadSecret
-        )
     }
 
     profileToDelete?.let { target ->
@@ -305,19 +306,28 @@ private fun ProfileCard(
 }
 
 /**
- * Диалог создания/редактирования профиля.
+ * Полноэкранный экран создания/редактирования профиля (Task 15.1).
+ *
+ * Закрывается ТОЛЬКО явными кнопками «Сохранить» / «Отмена»:
+ * - системный «Назад» блокируется через BackHandler(enabled = true) {};
+ * - нажатие мимо полей невозможно, т.к. это полноэкранный экран, а не Dialog.
  *
  * @param profile null для нового профиля; существующий профиль для редактирования.
  * @param onSave передаёт профиль, новый секрет (null — сохранить текущий) и колбэк результата.
  * @param onLoadSecret загружает секрет только для незалоченного существующего профиля.
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ServerEditDialog(
+private fun ServerEditScreen(
     profile: ServerProfile?,
     onDismiss: () -> Unit,
     onSave: (ServerProfile, ServerSecret?, (Boolean, String?) -> Unit) -> Unit,
     onLoadSecret: suspend (ServerProfile) -> ServerSecret?
 ) {
+    // Полностью блокируем системную кнопку «Назад»: форма не должна закрываться случайно.
+    // Закрытие возможно только по кнопкам «Отмена» или «Сохранить».
+    BackHandler(enabled = true) { /* умышленно ничего не делаем */ }
+
     val isNew = profile == null
     val isLocked = profile?.isLocked == true
     val initialAuthType = profile?.authType ?: AuthType.PASSWORD
@@ -402,29 +412,29 @@ private fun ServerEditDialog(
     }
     val formValid = hostValid && portValue != null && usernameValid && secretValid
 
-    Dialog(onDismissRequest = { if (!isSaving) onDismiss() }) {
-        Surface(
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = {
+                    Text(
+                        stringResource(
+                            if (isNew) R.string.settings_new_title else R.string.settings_edit_title
+                        )
+                    )
+                }
+            )
+        }
+    ) { innerPadding ->
+        // Полноэкранная прокручиваемая форма; imePadding поднимает поля и кнопки над клавиатурой.
+        Column(
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(vertical = 16.dp),
-            shape = MaterialTheme.shapes.extraLarge,
-            color = MaterialTheme.colorScheme.surface,
-            tonalElevation = 6.dp
+                .fillMaxSize()
+                .padding(innerPadding)
+                .imePadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Column(
-                modifier = Modifier
-                    .heightIn(max = 640.dp)
-                    .verticalScroll(rememberScrollState())
-                    .padding(24.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Text(
-                    text = stringResource(
-                        if (isNew) R.string.settings_new_title else R.string.settings_edit_title
-                    ),
-                    style = MaterialTheme.typography.headlineSmall
-                )
-
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
@@ -792,7 +802,6 @@ private fun ServerEditDialog(
                 }
             }
         }
-    }
 }
 
 /** Исключение для превышения лимита размера файла ключа (без раскрытия содержимого). */
