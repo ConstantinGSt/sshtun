@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -412,7 +413,12 @@ private fun ServerEditScreen(
     }
     val formValid = hostValid && portValue != null && usernameValid && secretValid
 
+    // Task 17.1: imePadding на корневом Scaffold плавно сжимает весь экран над клавиатурой,
+    // включая закреплённый bottomBar с кнопками «Сохранить» / «Отмена».
     Scaffold(
+        modifier = Modifier
+            .fillMaxSize()
+            .imePadding(),
         topBar = {
             TopAppBar(
                 title = {
@@ -423,14 +429,80 @@ private fun ServerEditScreen(
                     )
                 }
             )
+        },
+        // Кнопки управления закреплены внизу и всегда видны над клавиатурой.
+        bottomBar = {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TextButton(
+                    onClick = onDismiss,
+                    enabled = !isSaving
+                ) {
+                    Text(stringResource(R.string.settings_cancel))
+                }
+                Spacer(modifier = Modifier.size(8.dp))
+                Button(
+                    enabled = !isSaving && secretLoaded,
+                    onClick = {
+                        submitted = true
+                        saveError = null
+                        if (!formValid) return@Button
+                        val port = portValue ?: return@Button
+                        val profileToSave = ServerProfile(
+                            id = profile?.id ?: 0L,
+                            name = name.trim(),
+                            host = host.trim(),
+                            port = port,
+                            username = username.trim(),
+                            authType = authType,
+                            isLocked = profile?.isLocked ?: false,
+                            createdAt = profile?.createdAt ?: System.currentTimeMillis()
+                        )
+                        val newSecret: ServerSecret? = if (keepExistingSecret) {
+                            null
+                        } else {
+                            when (authType) {
+                                AuthType.PASSWORD -> ServerSecret.Password(secret)
+                                AuthType.KEY -> ServerSecret.PrivateKey(
+                                    privateKey = secret,
+                                    passphrase = passphrase.ifEmpty { null }
+                                )
+                            }
+                        }
+                        isSaving = true
+                        onSave(profileToSave, newSecret) { success, error ->
+                            isSaving = false
+                            if (success) {
+                                onDismiss()
+                            } else {
+                                saveError = error ?: "Не удалось сохранить профиль"
+                            }
+                        }
+                    }
+                ) {
+                    if (isSaving) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp
+                        )
+                    } else {
+                        Text(stringResource(R.string.settings_save))
+                    }
+                }
+            }
         }
     ) { innerPadding ->
-        // Полноэкранная прокручиваемая форма; imePadding поднимает поля и кнопки над клавиатурой.
+        // Прокручиваемая форма: verticalScroll позволяет дотянуться до любых полей
+        // при открытой клавиатуре, не перекрывая закреплённые нижние кнопки.
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .imePadding()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -615,48 +687,8 @@ private fun ServerEditScreen(
                         modifier = Modifier.fillMaxWidth()
                     )
                 } else {
-                    OutlinedTextField(
-                        value = secret,
-                        onValueChange = {
-                            secret = it
-                            keyFileMessage = null
-                            keyFileError = false
-                            saveError = null
-                        },
-                        label = {
-                            Text(
-                                stringResource(
-                                    if (isLocked) R.string.settings_new_key_label
-                                    else R.string.settings_key_label
-                                )
-                            )
-                        },
-                        minLines = 4,
-                        maxLines = 10,
-                        isError = (submitted && !secretValid) || keyFileError,
-                        supportingText = {
-                            when {
-                                keyFileMessage != null -> Text(
-                                    text = keyFileMessage.orEmpty(),
-                                    color = if (keyFileError) {
-                                        MaterialTheme.colorScheme.error
-                                    } else {
-                                        MaterialTheme.colorScheme.primary
-                                    }
-                                )
-                                submitted && !secretValid -> Text(
-                                    stringResource(R.string.settings_validation_secret)
-                                )
-                                isLocked -> Text(
-                                    stringResource(R.string.settings_new_secret_replaces_hint)
-                                )
-                                !isNew -> Text(
-                                    stringResource(R.string.settings_keep_secret_hint)
-                                )
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                    // Task 17.1: кнопки вставки/загрузки ключа размещены НАД полем ввода,
+                    // чтобы ими можно было воспользоваться в один клик при открытой клавиатуре.
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -704,6 +736,50 @@ private fun ServerEditScreen(
                     }
 
                     OutlinedTextField(
+                        value = secret,
+                        onValueChange = {
+                            secret = it
+                            keyFileMessage = null
+                            keyFileError = false
+                            saveError = null
+                        },
+                        label = {
+                            Text(
+                                stringResource(
+                                    if (isLocked) R.string.settings_new_key_label
+                                    else R.string.settings_key_label
+                                )
+                            )
+                        },
+                        // Task 17.1: фиксированная прокручиваемая высота поля SSH-ключа.
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 110.dp, max = 180.dp),
+                        isError = (submitted && !secretValid) || keyFileError,
+                        supportingText = {
+                            when {
+                                keyFileMessage != null -> Text(
+                                    text = keyFileMessage.orEmpty(),
+                                    color = if (keyFileError) {
+                                        MaterialTheme.colorScheme.error
+                                    } else {
+                                        MaterialTheme.colorScheme.primary
+                                    }
+                                )
+                                submitted && !secretValid -> Text(
+                                    stringResource(R.string.settings_validation_secret)
+                                )
+                                isLocked -> Text(
+                                    stringResource(R.string.settings_new_secret_replaces_hint)
+                                )
+                                !isNew -> Text(
+                                    stringResource(R.string.settings_keep_secret_hint)
+                                )
+                            }
+                        }
+                    )
+
+                    OutlinedTextField(
                         value = passphrase,
                         onValueChange = { passphrase = it; saveError = null },
                         label = { Text(stringResource(R.string.settings_passphrase_label)) },
@@ -740,66 +816,6 @@ private fun ServerEditScreen(
                     )
                 }
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End
-                ) {
-                    TextButton(
-                        onClick = onDismiss,
-                        enabled = !isSaving
-                    ) {
-                        Text(stringResource(R.string.settings_cancel))
-                    }
-                    Spacer(modifier = Modifier.size(8.dp))
-                    Button(
-                        enabled = !isSaving && secretLoaded,
-                        onClick = {
-                            submitted = true
-                            saveError = null
-                            if (!formValid) return@Button
-                            val port = portValue ?: return@Button
-                            val profileToSave = ServerProfile(
-                                id = profile?.id ?: 0L,
-                                name = name.trim(),
-                                host = host.trim(),
-                                port = port,
-                                username = username.trim(),
-                                authType = authType,
-                                isLocked = profile?.isLocked ?: false,
-                                createdAt = profile?.createdAt ?: System.currentTimeMillis()
-                            )
-                            val newSecret: ServerSecret? = if (keepExistingSecret) {
-                                null
-                            } else {
-                                when (authType) {
-                                    AuthType.PASSWORD -> ServerSecret.Password(secret)
-                                    AuthType.KEY -> ServerSecret.PrivateKey(
-                                        privateKey = secret,
-                                        passphrase = passphrase.ifEmpty { null }
-                                    )
-                                }
-                            }
-                            isSaving = true
-                            onSave(profileToSave, newSecret) { success, error ->
-                                isSaving = false
-                                if (success) {
-                                    onDismiss()
-                                } else {
-                                    saveError = error ?: "Не удалось сохранить профиль"
-                                }
-                            }
-                        }
-                    ) {
-                        if (isSaving) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(18.dp),
-                                strokeWidth = 2.dp
-                            )
-                        } else {
-                            Text(stringResource(R.string.settings_save))
-                        }
-                    }
-                }
             }
         }
 }
