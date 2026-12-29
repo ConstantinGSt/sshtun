@@ -113,4 +113,62 @@ class AppLoggerTest {
         // Индексы 0..MAX_LINES+9, последний из них отброшен, последняя останется.
         assertTrue(lines.last().contains("line ${AppLogger.MAX_LINES + 9}"))
     }
+
+    @Test
+    fun `network monitor records expected events and masks user ssh host`() {
+        AppLogger.recordNetworkEvent(
+            kind = NetworkEventKind.SSH_DIRECT,
+            destinationHost = "203.0.113.10",
+            destinationPort = 2222,
+            protocol = "TCP",
+            via = "DIRECT_TCP",
+            note = "SSH session to user-selected server"
+        )
+        AppLogger.recordNetworkEvent(
+            kind = NetworkEventKind.SOCKS5_LOOPBACK,
+            destinationHost = "127.0.0.1",
+            destinationPort = 10808,
+            protocol = "TCP",
+            via = "LOOPBACK",
+            note = "local"
+        )
+        AppLogger.recordNetworkEvent(
+            kind = NetworkEventKind.DNS_OVER_SSH,
+            destinationHost = "1.1.1.1",
+            destinationPort = 53,
+            protocol = "TCP",
+            via = "SSH_SOCKS5_TCP",
+            note = "dns"
+        )
+
+        val events = AppLogger.networkEventsSnapshot()
+        assertEquals(3, events.size)
+        // Реальный адрес пользовательского SSH-сервера не должен храниться в мониторе.
+        assertTrue(events[0].destination.startsWith(AppLogger.USER_SSH_SERVER_LABEL + ":"))
+        assertFalse(events.joinToString("\n") { it.destination }.contains("203.0.113.10"))
+        assertTrue(AppLogger.isExpectedNetworkEvent(events[0]))
+        assertTrue(AppLogger.isExpectedNetworkEvent(events[1]))
+        assertTrue(AppLogger.isExpectedNetworkEvent(events[2]))
+
+        val summary = AppLogger.networkEventsSummaryText()
+        assertTrue(summary.contains("unexpected=0"))
+        assertTrue(summary.contains("левые хосты не обнаружены"))
+    }
+
+    @Test
+    fun `network monitor detects unexpected destination`() {
+        AppLogger.recordNetworkEvent(
+            kind = NetworkEventKind.HTTPS_PROBE,
+            destinationHost = "evil.example",
+            destinationPort = 443,
+            protocol = "TLS/HTTPS",
+            via = "DIRECT_TCP",
+            note = "should not happen"
+        )
+
+        val events = AppLogger.networkEventsSnapshot()
+        assertEquals(1, events.size)
+        assertFalse(AppLogger.isExpectedNetworkEvent(events[0]))
+        assertTrue(AppLogger.networkEventsSummaryText().contains("unexpected=1"))
+    }
 }

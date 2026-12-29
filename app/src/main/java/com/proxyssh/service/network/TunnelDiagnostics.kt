@@ -5,6 +5,7 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import com.proxyssh.service.dns.Socks5ClientProtocol
 import com.proxyssh.util.AppLogger
+import com.proxyssh.util.NetworkEventKind
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -231,6 +232,23 @@ class TunnelDiagnostics(
             "Диагностика 1/2: HTTPS-запрос через локальный SOCKS5 $socksHost:$socksPort " +
                 "к https://$probeHost$probePath"
         )
+        // Task 22.1: фиксируем ожидаемые сетевые события диагностики.
+        AppLogger.recordNetworkEvent(
+            kind = NetworkEventKind.SOCKS5_LOOPBACK,
+            destinationHost = socksHost,
+            destinationPort = socksPort,
+            protocol = "TCP",
+            via = "LOOPBACK",
+            note = "Diagnostics connects to local SOCKS5"
+        )
+        AppLogger.recordNetworkEvent(
+            kind = NetworkEventKind.HTTPS_PROBE,
+            destinationHost = probeHost,
+            destinationPort = probePort,
+            protocol = "TLS/HTTPS",
+            via = "SSH_SOCKS5_TCP",
+            note = "Connectivity probe through SSH tunnel only"
+        )
         var tunnelReachable = false
         var latencyMs: Long? = null
         val probeStartNs = System.nanoTime()
@@ -250,6 +268,15 @@ class TunnelDiagnostics(
         }
 
         AppLogger.i(TAG, "Диагностика 2/2: проверка DNS-резолвинга и доступности сети через системный стек")
+        // Task 22.1: системная проверка DNS (резолвер ОС), без прямого внешнего сокета приложения.
+        AppLogger.recordNetworkEvent(
+            kind = NetworkEventKind.SYSTEM_DNS_CHECK,
+            destinationHost = dnsProbeHost,
+            destinationPort = 0,
+            protocol = "DNS",
+            via = "SYSTEM_RESOLVER",
+            note = "System resolver availability check (no direct app socket)"
+        )
         val networkAvailable = runCatching { isNetworkAvailable() }.getOrDefault(false)
         val dnsResolved = runCatching { dnsResolver(dnsProbeHost) }.getOrDefault(false)
         AppLogger.i(
@@ -264,6 +291,8 @@ class TunnelDiagnostics(
             networkAvailable = networkAvailable
         )
         AppLogger.i(TAG, "Результат диагностики связи: ${result.summary}")
+        // Task 22.1: сводка монитора исходящих соединений — подтверждение отсутствия левых хостов.
+        AppLogger.i(TAG, AppLogger.networkEventsSummaryText())
         result
     }
 

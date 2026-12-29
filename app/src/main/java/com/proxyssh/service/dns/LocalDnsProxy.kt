@@ -1,6 +1,7 @@
 package com.proxyssh.service.dns
 
 import com.proxyssh.util.AppLogger
+import com.proxyssh.util.NetworkEventKind
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -113,6 +114,25 @@ class LocalDnsProxy(
         val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
         proxyScope = scope
         AppLogger.i(TAG, "Локальный DNS-прокси запущен (UDP -> DNS-over-TCP через SSH)")
+        // Task 22.1: фиксируем ожидаемые сетевые назначения DNS-контура.
+        // Реальное TCP-соединение делается только к loopback SOCKS5; сам DNS-запрос
+        // уходит через SSH-туннель (DNS-over-TCP) к публичному upstream.
+        AppLogger.recordNetworkEvent(
+            kind = NetworkEventKind.SOCKS5_LOOPBACK,
+            destinationHost = socksHost,
+            destinationPort = socksPort,
+            protocol = "TCP",
+            via = "LOOPBACK",
+            note = "Local DNS proxy connects to local SOCKS5"
+        )
+        AppLogger.recordNetworkEvent(
+            kind = NetworkEventKind.DNS_OVER_SSH,
+            destinationHost = upstreamDnsHost,
+            destinationPort = upstreamDnsPort,
+            protocol = "TCP",
+            via = "SSH_SOCKS5_TCP",
+            note = "DNS-over-TCP via SOCKS5 inside SSH tunnel (no direct UDP to provider)"
+        )
         scope.launch {
             val buffer = ByteArray(UDP_RECEIVE_BUFFER_SIZE)
             while (isActive) {

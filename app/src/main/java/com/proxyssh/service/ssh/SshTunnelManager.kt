@@ -13,6 +13,7 @@ import com.proxyssh.domain.models.ServerSecret
 import com.proxyssh.domain.repository.ServerRepository
 import com.proxyssh.domain.validation.HostValidator
 import com.proxyssh.util.AppLogger
+import com.proxyssh.util.NetworkEventKind
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -90,6 +91,16 @@ class SshTunnelManager(
             AppLogger.i(TAG, "Инициализация SSH-подключения (тип авторизации: ${profile.authType})")
             validateCredentials(profile, secret)
             AppLogger.i(TAG, "Параметры профиля и секрет прошли проверку")
+            // Task 22.1: фиксируем ожидаемое прямое исходящее соединение процесса (SSH к профилю).
+            // Реальный host/port пользователя маскируется внутри AppLogger.
+            AppLogger.recordNetworkEvent(
+                kind = NetworkEventKind.SSH_DIRECT,
+                destinationHost = profile.host,
+                destinationPort = profile.port,
+                protocol = "TCP",
+                via = "DIRECT_TCP",
+                note = "SSH session to user-selected server"
+            )
             mutex.withLock {
                 disconnectInternal()
                 _connectionStatus.value = ConnectionStatus.CONNECTING

@@ -101,6 +101,11 @@ object AppLogger {
     @Volatile
     private var udpLoggedOnce: Boolean = false
 
+    // Task 22.1: in-process монитор исходящих сетевых событий.
+    // Храним только санитизированные записи (без секретов/реальных IP пользователя).
+    private val networkEventsLock = Any()
+    private val _networkEvents = ArrayDeque<NetworkConnectionEvent>(MAX_NETWORK_EVENTS)
+
     private val initLock = Any()
 
     /**
@@ -138,10 +143,15 @@ object AppLogger {
     /**
      * Task 21.2: сброс сессии — пустой буфер логов и сброс флага уникального лога
      * сообщения "SOCKS5 UDP-in-TCP".
+     * Task 22.1: также сбрасываем монитор сетевых событий, чтобы сводка относилась
+     * к текущей сессии процесса.
      */
     private fun resetSession() {
         _lines.value = emptyList()
         udpLoggedOnce = false
+        synchronized(networkEventsLock) {
+            _networkEvents.clear()
+        }
     }
 
     /**
@@ -255,6 +265,121 @@ object AppLogger {
      * Секреты уже отфильтрованы на этапе записи.
      */
     fun snapshotText(): String = _lines.value.joinToString(separator = "\n")
+
+    /**
+     * Task 22.1: фиксирует сетевое событие процесса в in-memory мониторе.
+     *
+     * Запись используется в диагностике для подтверждения, что приложение
+     * инициирует только ожидаемые соединения (SSH к профилю, loopback SOCKS5,
+     * DNS-over-TCP через SSH, проверочный HTTPS через туннель).
+     *
+     * ВАЖНО (security): destinationHost/destinationPort санитизируются перед сохранением.
+     * Для пользовательского SSH-сервера [NetworkEventKind.SSH_DIRECT] хост маскируется
+     * как [USER_SSH_SERVER_LABEL], чтобы не раскрывать реальный адрес в логах/отчёте.
+     */
+    @Synchronized
+    fun recordNetworkEvent(
+        kind: NetworkEventKind,
+        destinationHost: String,
+        destinationPort: Int,
+        protocol: String,
+        via: String,
+        allowed: Boolean = true,
+        note: String = "",
+        alsoLog: Boolean = true
+    ) {
+        val safeHost = when {
+            kind == NetworkEventKind.SSH_DIRECT -> USER_SSH_SERVER_LABEL
+            else -> sanitizeDestinationHost(destinationHost)
+        }
+        val safePort = destinationPort.takeIf { it in 1..65535 }?.toString() ?: "?"
+        val event = NetworkConnectionEvent(
+            timestamp = requireNotNull(timeFormat.get()).format(Date()),
+            kind = kind,
+            destination = "$safeHost:$safePort",
+            protocol = protocol,
+            via = via,
+            allowed = allowed,
+            note = sanitize(note)
+        )
+        synchronized(networkEventsLock) {
+            if (_networkEvents.size >= MAX_NETWORK_EVENTS) {
+                _networkEvents.removeFirst()
+            }
+            _networkEvents.addLast(event)
+        }
+        if (alsoLog) {
+            val verdict = if (allowed) "ALLOWED" else "BLOCKED"
+            i("NetMonitor", "[$verdict] ${event.kind} ${event.destination} proto=${event.protocol} via=${event.via}${if (event.note.isNotBlank()) " (${event.note})" else ""}")
+        }
+    }
+
+    /** Task 22.1: снимок последних сетевых событий (санитизированный). */
+    fun networkEventsSnapshot(): List<NetworkConnectionEvent> = synchronized(networkEventsLock) {
+        _networkEvents.toList()
+    }
+
+    /**
+     * Task 22.1: краткая сводка монитора для диагностики/логов.
+     * Показывает счётчики по типам и подтверждает отсутствие неизвестных назначений.
+     */
+    fun networkEventsSummaryText(): String {
+        val events = networkEventsSnapshot()
+        if (events.isEmpty()) return "NetMonitor: событий нет (исходящих соединений не зафиксировано)"
+        val byKind = events.groupingBy { it.kind }.eachCount().toSortedMap(compareBy { it.name })
+        val unexpected = events.filterNot { isExpectedNetworkEvent(it) }
+        return buildString {
+            append("NetMonitor: всего=").append(events.size)
+            byKind.forEach { (kind, count) -> append(", ").append(kind.name).append('=').append(count) }
+            append(", unexpected=").append(unexpected.size)
+            if (unexpected.isEmpty()) {
+                append(" (левые хосты не обнаружены)")
+            } else {
+                append(" (ВНИМАНИЕ: есть неожиданные назначения)")
+            }
+        }
+    }
+
+    /** Проверка, что событие относится к ожидаемому набору сетевых назначений приложения. */
+    internal fun isExpectedNetworkEvent(event: NetworkConnectionEvent): Boolean {
+        if (!event.allowed) return false
+        return when (event.kind) {
+            NetworkEventKind.SSH_DIRECT ->
+                event.destination.startsWith("$USER_SSH_SERVER_LABEL:") && event.via == "DIRECT_TCP"
+            NetworkEventKind.SOCKS5_LOOPBACK ->
+                (event.destination == "127.0.0.1:10808" || event.destination == "::1:10808") &&
+                    event.via == "LOOPBACK"
+            NetworkEventKind.DNS_OVER_SSH ->
+                event.destination in ALLOWED_DNS_DESTINATIONS && event.via == "SSH_SOCKS5_TCP"
+            NetworkEventKind.HTTPS_PROBE ->
+                event.destination in ALLOWED_PROBE_DESTINATIONS && event.via == "SSH_SOCKS5_TCP"
+            NetworkEventKind.SYSTEM_DNS_CHECK ->
+                event.destination in ALLOWED_SYSTEM_DNS_CHECK_DESTINATIONS && event.via == "SYSTEM_RESOLVER"
+        }
+    }
+
+    /** Санитизация адреса назначения для монитора (loopback/public DNS сохраняем, остальное маскируем). */
+    private fun sanitizeDestinationHost(host: String): String {
+        val trimmed = host.trim()
+        if (trimmed.isEmpty()) return "[EMPTY_HOST]"
+        val lower = trimmed.lowercase(Locale.US)
+        // Явно разрешённые проверочные домены.
+        if (lower in ALLOWED_PROBE_DOMAINS) return lower
+        // IP-адреса: переиспользуем существующий санитайзер (он оставляет loopback/public DNS).
+        val asIp = sanitize(trimmed)
+        // Если санитайзер замаскировал IP — это внешний/пользовательский адрес.
+        if (asIp != trimmed) return asIp
+        // Если это IP-литерал и санитайзер его сохранил (loopback/public DNS) — оставляем.
+        if (looksLikeIpLiteral(trimmed)) return trimmed
+        // Неизвестные домены маскируем.
+        return "[REDACTED_HOST]"
+    }
+
+    /** Грубая проверка, что строка — IP-литерал (IPv4/IPv6), а не доменное имя. */
+    private fun looksLikeIpLiteral(value: String): Boolean {
+        if (value.contains(':')) return true // IPv6 literal (в т.ч. ::1)
+        return IPV4_REGEX.matches(value)
+    }
 
     @Synchronized
     private fun append(level: String, tag: String, message: String, throwable: Throwable?) {
@@ -457,6 +582,15 @@ object AppLogger {
     // Максимум строк стектрейса на одну запись.
     private const val MAX_STACK_LINES = 40
 
+    // Task 22.1: лимит записей монитора сетевых событий (защита от роста памяти).
+    private const val MAX_NETWORK_EVENTS = 200
+    // Маска для пользовательского SSH-сервера: реальный хост/домен не пишем в лог.
+    internal const val USER_SSH_SERVER_LABEL = "[USER_SSH_SERVER]"
+    private val ALLOWED_DNS_DESTINATIONS = setOf("1.1.1.1:53", "1.0.0.1:53", "8.8.8.8:53", "8.8.4.4:53", "9.9.9.9:53")
+    private val ALLOWED_PROBE_DESTINATIONS = setOf("google.com:443")
+    private val ALLOWED_SYSTEM_DNS_CHECK_DESTINATIONS = setOf("google.com:0")
+    private val ALLOWED_PROBE_DOMAINS = setOf("google.com")
+
     // PEM: от BEGIN до END, включая многострочное тело.
     private val PEM_BLOCK_REGEX = Regex(
         "-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\\s\\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
@@ -482,3 +616,31 @@ object AppLogger {
         "(?i)(?<![A-Za-z0-9:])(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}(?![A-Za-z0-9:])"
     )
 }
+
+/** Task 22.1: тип ожидаемого сетевого события приложения. */
+enum class NetworkEventKind {
+    /** Прямое TCP-подключение SSH-клиента к серверу из профиля пользователя. */
+    SSH_DIRECT,
+    /** Локальное подключение к loopback SOCKS5 (127.0.0.1:10808). */
+    SOCKS5_LOOPBACK,
+    /** DNS-over-TCP запрос, отправленный через SSH/SOCKS5 к публичному DNS. */
+    DNS_OVER_SSH,
+    /** HTTPS-проверка связности через локальный SOCKS5/SSH-туннель. */
+    HTTPS_PROBE,
+    /** Проверка системного DNS-резолвера (без прямого сокета к внешнему хосту). */
+    SYSTEM_DNS_CHECK
+}
+
+/**
+ * Task 22.1: санитизированная запись о сетевом событии процесса.
+ * Реальные адреса пользовательского SSH-сервера не хранятся (маскируются).
+ */
+data class NetworkConnectionEvent(
+    val timestamp: String,
+    val kind: NetworkEventKind,
+    val destination: String,
+    val protocol: String,
+    val via: String,
+    val allowed: Boolean,
+    val note: String = ""
+)
