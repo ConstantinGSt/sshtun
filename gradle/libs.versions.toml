@@ -17,8 +17,6 @@ room = "2.6.1"
 securityCrypto = "1.1.0"
 # Современный форк JSch с поддержкой Ed25519/ECDSA/RSA.
 jsch = "0.2.21"
-# tun2socks AAR (аналог hev-socks5-tunnel, доступный в Maven Central).
-tun2socks = "1.0.4"
 # Лёгкий ридер офлайн-базы GeoIP формата .mmdb.
 maxmindDb = "2.1.0"
 # BouncyCastle: криптопровайдер Ed25519 для Android < 13 (нет нативного EdDSA в java.security).
@@ -47,8 +45,6 @@ androidx-room-compiler = { group = "androidx.room", name = "room-compiler", vers
 androidx-security-crypto = { group = "androidx.security", name = "security-crypto", version.ref = "securityCrypto" }
 # SSH-клиент JSch (mwiede fork).
 jsch = { group = "com.github.mwiede", name = "jsch", version.ref = "jsch" }
-# tun2socks (JNI-обёртка над TUN -> SOCKS5).
-tun2socks = { group = "com.ooimi.library", name = "tun2socks", version.ref = "tun2socks" }
 # Ридер GeoLite2-Country.mmdb.
 maxmind-db = { group = "com.maxmind.db", name = "maxmind-db", version.ref = "maxmindDb" }
 # BouncyCastle (bcprov): поддержка Ed25519 в JSch на старых версиях Android.

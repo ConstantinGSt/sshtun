@@ -100,9 +100,10 @@ android {
             // во всех версиях multi-release JAR (9, 11, 15, ...) — исключаем шаблоном.
             excludes += "META-INF/versions/**/OSGI-INF/MANIFEST.MF"
         }
-        // Task 7.2: в APK включаем только ARM ABI — .so для arm64-v8a (64-битные устройства)
-        // и armeabi-v7a (32-битный userspace на Unisoc T606). Из AAR зависимости tun2socks
-        // попадают jni/<abi>/libgojni.so для x86/x86_64 — их исключаем из пакета.
+        // Task 7.2 / Task 17.2: в APK включаем только ARM ABI — .so для arm64-v8a
+        // (64-битные устройства) и armeabi-v7a (32-битный userspace на Unisoc T606).
+        // Локальный AAR hev-socks5-tunnel уже содержит только эти две архитектуры;
+        // исключения для x86 оставляем как страховку от транзитивных зависимостей.
         jniLibs {
             excludes += "lib/x86/*.so"
             excludes += "lib/x86_64/*.so"
@@ -131,9 +132,12 @@ dependencies {
     // Шифрованное хранилище секретов (Android Keystore).
     implementation(libs.androidx.security.crypto)
 
-    // SSH-клиент (Ed25519/ECDSA/RSA) и tun2socks (TUN -> SOCKS5).
+    // SSH-клиент (Ed25519/ECDSA/RSA).
     implementation(libs.jsch)
-    implementation(libs.tun2socks)
+    // Task 17.2: нативный движок hev-socks5-tunnel (TUN -> SOCKS5) в виде локального AAR.
+    // Внутри: classes.jar с hev.htproxy.TProxyService и jni/{arm64-v8a,armeabi-v7a}/*.so,
+    // собранные из официального исходника heiher/hev-socks5-tunnel (тег 2.21.0).
+    implementation(files("libs/hev-socks5-tunnel.aar"))
 
     // Офлайн GeoIP: чтение .mmdb (GeoLite2-Country / аналог).
     implementation(libs.maxmind.db)

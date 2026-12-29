@@ -55,7 +55,7 @@ Forwarding / SOCKS5 + `tun2socks`) и применяет правила GeoIP-м
 | Room (runtime + KSP compiler) | 2.6.1 |
 | AndroidX Security Crypto | 1.1.0 (Keystore, AES-256-GCM) |
 | SSH-клиент | `com.github.mwiede:jsch` 0.2.21 (Ed25519, ECDSA, RSA) |
-| tun2socks (JNI-обёртка) | `com.ooimi.library:tun2socks` 1.0.4 |
+| tun2socks (JNI/AAR) | `hev-socks5-tunnel` 2.21.0 (локальный AAR, `arm64-v8a` + `armeabi-v7a`) |
 | GeoIP (ридер .mmdb) | `com.maxmind.db:maxmind-db` 2.1.0 |
 
 Минимальная версия API — 26, целевая/compile SDK — 35.
@@ -80,7 +80,7 @@ app/src/main/java/com/proxyssh/
 │   ├── ssh/        # SshTunnelManager, SshTunnel, LocalSocks5Proxy, Socks5Protocol, SshConnectionSupervisor, ReconnectBackoff
 │   ├── dns/        # LocalDnsProxy, DnsTcpFraming, Socks5ClientProtocol
 │   ├── network/    # NetworkMonitor, AndroidNetworkMonitor (ConnectivityManager)
-│   └── vpn/        # SshVpnService (VpnService), Tun2SocksEngine (JNI)
+│   └── vpn/        # SshVpnService (VpnService), HevSocks5TunnelEngine (JNI)
 └── ui/             # MainActivity-экран, MainViewModel, SettingsScreen, SettingsViewModel, theme
 ```
 
@@ -101,7 +101,7 @@ SshVpnService (VpnService, ForegroundService)
   - establish() → дескриптор TUN
         │
         ▼
-Tun2SocksEngine (JNI, tun2socks): пакеты из TUN-дескриптора
+HevSocks5TunnelEngine (JNI, hev-socks5-tunnel): пакеты из TUN-дескриптора
         │  перенаправляет TCP/UDP в
         ▼
 LocalSocks5Proxy (SOCKS5, 127.0.0.1:10808, только loopback)
@@ -148,8 +148,10 @@ LocalSocks5Proxy → SSH-туннель → 1.1.1.1:53 (TCP)
 - **`LocalDnsProxy`** (`service/dns`): слушает UDP `127.0.0.1:1053`, оборачивает
   каждый DNS-пакет в DNS-over-TCP и отправляет через SOCKS5 на `1.1.1.1:53`.
 - **`DnsTcpFraming`** (`service/dns`): 2-байтовый префикс длины + payload.
-- **`Tun2SocksEngine`** (`service/vpn`): JNI-обёртка над движком tun2socks;
-  перенаправляет пакеты из дескриптора TUN в локальный SOCKS5 (`127.0.0.1:10808`).
+- **`HevSocks5TunnelEngine`** (`service/vpn`): JNI-обёртка над нативным движком
+  `hev-socks5-tunnel` (локальный AAR); генерирует YAML-конфиг в `cacheDir`,
+  запускает `TProxyService.TProxyStartService(config, tunFd)` и перенаправляет
+  пакеты из дескриптора TUN в локальный SOCKS5 (`127.0.0.1:10808`).
 - **`SshVpnService`** (`service/vpn`): наследник `android.net.VpnService`;
   настраивает `VpnService.Builder`, связывает TUN, локальный SOCKS5 и
   локальный DNS-прокси; ForegroundService с уведомлением и кнопкой

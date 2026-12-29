@@ -49,7 +49,7 @@ import java.net.Socket
  * - [SshTunnelManager] + [SshConnectionSupervisor] поднимают SSH и локальный SOCKS5 (127.0.0.1:10808)
  *   с автопереподключением и Kill-Switch (TUN не опускается при реконнекте);
  * - [LocalDnsProxy] слушает UDP 127.0.0.1:1053 и шлёт DNS-over-TCP через SOCKS5/SSH;
- * - [Tun2SocksEngine] перенаправляет пакеты из TUN-дескриптора в локальный SOCKS5;
+ * - [HevSocks5TunnelEngine] (нативный hev-socks5-tunnel) перенаправляет пакеты из TUN в SOCKS5;
  * - [VpnService.Builder] задаёт маршруты «весь мир, кроме RU/IR» из [GeoIpRouter],
  *   DNS 1.1.1.1 и исключает собственный процесс из TUN (защита от петли SSH).
  *
@@ -76,9 +76,9 @@ class SshVpnService : VpnService() {
     private var statusCollectJob: Job? = null
     private var supervisor: SshConnectionSupervisor? = null
     private var localDnsProxy: LocalDnsProxy? = null
-    private var tun2SocksEngine: Tun2SocksEngine? = null
+    private var hevTunnelEngine: HevSocks5TunnelEngine? = null
 
-    // fd, ещё не переданный движку: нужно закрыть вручную при ошибке запуска tun2socks.
+    // fd, ещё не переданный движку: нужно закрыть вручную при ошибке запуска hev-socks5-tunnel.
     private var pendingTunFd: Int = -1
 
     override fun onCreate() {
@@ -151,8 +151,8 @@ class SshVpnService : VpnService() {
         connectJob?.cancel()
         disconnectJob?.cancel()
         statusCollectJob?.cancel()
-        runCatching { tun2SocksEngine?.stop() }
-        tun2SocksEngine = null
+        runCatching { hevTunnelEngine?.stop() }
+        hevTunnelEngine = null
         closePendingTunFd()
         runCatching { localDnsProxy?.stop() }
         localDnsProxy = null
@@ -288,20 +288,21 @@ class SshVpnService : VpnService() {
         pendingTunFd = tunFd
         AppLogger.i(TAG, "TUN fd получен через detachFd (fd=$tunFd), ссылка ParcelFileDescriptor обнулена")
 
-        // 6. tun2socks: TUN fd -> локальный SOCKS5 127.0.0.1:10808.
-        AppLogger.i(TAG, "Шаг 6/6: запуск tun2socks (TUN -> SOCKS5 127.0.0.1:10808)")
-        val engine = Tun2SocksEngine(
+        // 6. hev-socks5-tunnel: TUN fd -> локальный SOCKS5 127.0.0.1:10808.
+        // Task 17.2: заменили падавший Go-движок libgojni.so на нативный C-движок hev-socks5-tunnel.
+        AppLogger.i(TAG, "Шаг 6/6: запуск hev-socks5-tunnel (TUN -> SOCKS5 127.0.0.1:10808)")
+        val engine = HevSocks5TunnelEngine(
             context = applicationContext,
-            mtu = Tun2SocksEngine.DEFAULT_MTU,
+            mtu = HevSocks5TunnelEngine.DEFAULT_MTU,
             socksHost = SshTunnelManager.DEFAULT_SOCKS_HOST,
             socksPort = SshTunnelManager.DEFAULT_SOCKS_PORT
         )
         // Аналогично: при отмене cleanup увидит движок и вызовет stop().
-        tun2SocksEngine = engine
+        hevTunnelEngine = engine
         withContext(Dispatchers.IO) { engine.start(tunFd) }
-        // Движок успешно запущен и теперь владеет fd — вручную его не закрываем.
+        // Движок успешно запущен и теперь владеет fd (закроет его в stop()) — вручную не закрываем.
         pendingTunFd = -1
-        AppLogger.i(TAG, "tun2socks запущен")
+        AppLogger.i(TAG, "hev-socks5-tunnel запущен")
 
         // Зеркалируем статус супервизора (CONNECTED/RECONNECTING/DISCONNECTED) в UI и уведомление.
         updateConnectionStatus(connectionSupervisor.connectionStatus.value)
@@ -348,10 +349,10 @@ class SshVpnService : VpnService() {
      *   исключений (/16 для IPv4, /32 для IPv6), чтобы общее число маршрутов было < 3000.
      */
     private fun establishTunInterface(router: GeoIpRouter): ParcelFileDescriptor? {
-        AppLogger.i(TAG, "Настройка VpnService.Builder: MTU=${Tun2SocksEngine.DEFAULT_MTU}, DNS=$DNS_SERVER, маршруты без RU/IR")
+        AppLogger.i(TAG, "Настройка VpnService.Builder: MTU=${HevSocks5TunnelEngine.DEFAULT_MTU}, DNS=$DNS_SERVER, маршруты без RU/IR")
         val builder = Builder()
             .setSession(getString(R.string.app_name))
-            .setMtu(Tun2SocksEngine.DEFAULT_MTU)
+            .setMtu(HevSocks5TunnelEngine.DEFAULT_MTU)
             // Виртуальные адреса внутри TUN (пакетов от них ждёт tun2socks).
             .addAddress(VPN_ADDRESS_V4, VPN_ADDRESS_V4_PREFIX)
             .addAddress(VPN_ADDRESS_V6, VPN_ADDRESS_V6_PREFIX)
@@ -431,13 +432,15 @@ class SshVpnService : VpnService() {
         statusCollectJob?.cancel()
         statusCollectJob = null
 
-        // Сначала останавливаем tun2socks, чтобы он перестал читать TUN.
-        val engine = tun2SocksEngine
-        tun2SocksEngine = null
+        // Сначала останавливаем hev-socks5-tunnel, чтобы он перестал читать TUN.
+        val engine = hevTunnelEngine
+        hevTunnelEngine = null
         if (engine != null) {
-            // Если движок успел стартовать, он сам владеет и закрывает fd — не закрываем дважды.
+            // stop() синхронно джойнит нативный поток — уводим с Main на IO,
+            // чтобы не блокировать UI/жизненный цикл сервиса.
             val engineStarted = engine.isStarted
-            runCatching { engine.stop() }
+            withContext(Dispatchers.IO) { runCatching { engine.stop() } }
+            // Если движок успел стартовать, он сам закрыл fd в stop() — не закрываем дважды.
             if (engineStarted) pendingTunFd = -1
         }
         closePendingTunFd()
