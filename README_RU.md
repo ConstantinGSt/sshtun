@@ -1,4 +1,4 @@
-# ProxySSH
+# ProxySSH для Андроид
 
 [English](README.md) | **Русский**
 
