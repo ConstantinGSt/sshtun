@@ -111,3 +111,66 @@ docker run --rm -v "$(pwd):/workspace" -v "gradle-cache:/root/.gradle" \
 ## Лицензия
 
 Проект распространяется по лицензии, указанной в репозитории (добавьте файл `LICENSE` перед публикацией, если требуется).
+
+---
+
+## Структура проекта и архитектура
+
+```text
+sshtun/
+├── Dockerfile                        # Образ с JDK 17 и Android SDK 34 для изолированной сборки APK
+├── SECURITY_AUDIT.md                 # Отчёт статического аудита: отсутствие телеметрии и режим «только туннель»
+├── README.md / README_RU.md          # Документация проекта (EN / RU)
+│
+└── app/
+    ├── build.gradle.kts              # Зависимости (Compose, Room, JSch, BouncyCastle, hev-socks5-tunnel)
+    └── src/main/
+        ├── AndroidManifest.xml       # Разрешения (INTERNET, FOREGROUND_SERVICE, VpnService)
+        ├── assets/                   # Офлайн-базы маршрутизации (CIDR-списки подсетей RU и IR)
+        ├── res/                      # Адаптивная векторная иконка туннеля и локализация (EN / RU)
+        └── java/com/proxyssh/
+            ├── data/
+            │   ├── crypto/           # SecretVaultManager: 5 случайных схем шифрования (AES-GCM, ChaCha20 и др.) + соль
+            │   ├── db/               # Room Database: метаданные профилей и статус блокировки секрета
+            │   ├── geoip/            # GeoIpRouter: парсинг CIDR, агрегация и исключение подсетей RU/IR
+            │   ├── repository/       # ServerRepository: связка БД и зашифрованного хранилища
+            │   └── transfer/         # ProfileExportCrypto: шифрование/импорт файлов профиля `.sshtun.enc` по паролю
+            ├── domain/model/         # Бизнес-модели (ServerProfile, AuthType, VpnState)
+            ├── service/
+            │   ├── ssh/              # SshTunnelManager & Socks5Upstream: SSH-сессия (только `direct-tcpip`),
+            │   │                     # локальный SOCKS5 (:10808), отсечка QUIC (UDP:443) и Keep-Alive
+            │   ├── dns/              # LocalDnsProxy (:1053): перехват DNS и отправка через SSH по TCP
+            │   └── vpn/              # SshVpnService & HevSocks5TunnelEngine: TUN-интерфейс и C-движок `hev-socks5-tunnel`
+            ├── ui/                   # Jetpack Compose UI (MainScreen, SettingsScreen, ServerEditScreen)
+            └── util/                 # AppLogger (живой лог), NetMonitor (аудит сокетов), TunnelDiagnostics (Ping-тест)
+```
+
+### Схема прохождения трафика
+
+```text
+[ Приложения на устройстве ]
+       │
+       ├──► Трафик на IP России (RU) или Ирана (IR)
+       │         └─► Исключён в GeoIpRouter -> идёт НАПРЯМУЮ через Wi-Fi / LTE
+       │
+       └──► Весь остальной мировой трафик
+                 ▼
+       [ Android VpnService (TUN) ] ──► [ HevSocks5TunnelEngine ]
+                                                │
+                 ┌──────────────────────────────┴──────────────────────────────┐
+                 ▼ (DNS порт 53)                                               ▼ (TCP трафик)
+       [ LocalDnsProxy :1053 ] ───► [ Local SOCKS5 :10808 ] ◄──────────────────┘
+                                                │
+                                                ▼
+                                    [ SshTunnelManager (JSch) ]
+                                    (только `direct-tcpip`, без shell)
+                                                │
+                                                ▼
+                                       [ Целевой SSH-сервер ]
+```
+
+## Диагностика и логирование
+
+* **Живой терминал в интерфейсе:** На главном экране под кнопкой запуска отображается журнал работы текущей сессии в реальном времени.
+* **Автоматическое сохранение в `Downloads`:** При каждом запуске приложения/сессии лог записывается в текстовый файл **`Downloads/ProxySSH_session.log`** (хранит до **500 последних строк** текущей сессии и перезаписывается при новом запуске, не засоряя память устройства).
+* **Защита конфиденциальных данных в логах:** Перед выводом на экран и записью в файл встроенный фильтр `AppLogger` автоматически очищает и маскирует пароли, приватные SSH-ключи, кодовые фразы и реальные IP-адреса серверов (`[REDACTED_IP]`), чтобы файл лога можно было безопасно отправлять для диагностики.

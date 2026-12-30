@@ -111,3 +111,66 @@ The full list of network connections initiated by the app and the source-code au
 ## License
 
 This project is distributed under the license specified in the repository (add a `LICENSE` file before publishing if needed).
+
+---
+
+## Project Structure & Architecture
+
+```text
+sshtun/
+├── Dockerfile                        # Isolated JDK 17 + Android SDK 34 build environment
+├── SECURITY_AUDIT.md                 # Static security audit: zero telemetry & tunnel-only verification
+├── README.md / README_RU.md          # Documentation (EN / RU)
+│
+└── app/
+    ├── build.gradle.kts              # Dependencies (Compose, Room, JSch, BouncyCastle, hev-socks5-tunnel)
+    └── src/main/
+        ├── AndroidManifest.xml       # System permissions (INTERNET, FOREGROUND_SERVICE, VpnService)
+        ├── assets/                   # Offline GeoIP routing lists (CIDR blocks for RU and IR)
+        ├── res/                      # Adaptive vector icon & localization resources (EN / RU)
+        └── java/com/proxyssh/
+            ├── data/
+            │   ├── crypto/           # SecretVaultManager: 5 randomized cipher suites (AES-GCM, ChaCha20, etc.) + dynamic salt
+            │   ├── db/               # Room Database: server profile metadata and lock state
+            │   ├── geoip/            # GeoIpRouter: CIDR parsing, route aggregation, and RU/IR bypass
+            │   ├── repository/       # ServerRepository: combines Room DB and encrypted SecretVaultManager
+            │   └── transfer/         # ProfileExportCrypto: password-protected `.sshtun.enc` export/import (PBKDF2 + AES-GCM)
+            ├── domain/model/         # Domain models (ServerProfile, AuthType, VpnState)
+            ├── service/
+            │   ├── ssh/              # SshTunnelManager & Socks5Upstream: JSch session (`direct-tcpip` only),
+            │   │                     # local SOCKS5 (:10808), QUIC (UDP:443) fast TCP fallback & Keep-Alive
+            │   ├── dns/              # LocalDnsProxy (:1053): DNS-over-TCP relay through SSH tunnel
+            │   └── vpn/              # SshVpnService & HevSocks5TunnelEngine: TUN interface & native `hev-socks5-tunnel`
+            ├── ui/                   # Jetpack Compose UI (MainScreen, SettingsScreen, ServerEditScreen)
+            └── util/                 # AppLogger (live log), NetMonitor (socket audit), TunnelDiagnostics (latency test)
+```
+
+### Traffic Flow
+
+```text
+[ Device Applications ]
+       │
+       ├──► Traffic to Russia (RU) or Iran (IR) IP ranges
+       │         └─► Excluded in GeoIpRouter -> routed DIRECTLY via Wi-Fi / LTE
+       │
+       └──► All other global traffic
+                 ▼
+       [ Android VpnService (TUN) ] ──► [ HevSocks5TunnelEngine ]
+                                                │
+                 ┌──────────────────────────────┴──────────────────────────────┐
+                 ▼ (DNS port 53)                                               ▼ (TCP traffic)
+       [ LocalDnsProxy :1053 ] ───► [ Local SOCKS5 :10808 ] ◄──────────────────┘
+                                                │
+                                                ▼
+                                    [ SshTunnelManager (JSch) ]
+                                    (`direct-tcpip` only, no shell/exec)
+                                                │
+                                                ▼
+                                       [ Target SSH Server ]
+```
+
+## Diagnostics & Session Logging
+
+* **Live UI Console:** The main screen displays a real-time connection log right below the main power button.
+* **Automatic Export to `Downloads`:** On each launch/session, logs are written to **`Downloads/ProxySSH_session.log`** (capped at the **last 500 lines** of the current session and overwritten on each new start so storage is never bloated).
+* **Sensitive Data Redaction:** `AppLogger` automatically strips and masks passwords, private SSH keys, passphrases, and server IP addresses (`[REDACTED_IP]`) before displaying or writing logs to disk, making the log file safe to share for troubleshooting.
