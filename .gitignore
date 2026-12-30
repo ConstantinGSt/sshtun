@@ -48,14 +48,7 @@ Thumbs.db
 .gradle/
 build/
 
-# Приватные SSH-ключи и зашифрованные профили экспорта (v1.0.2+)
-*.pem
-*.key
-id_ed25519*
-id_rsa*
-*.proxyssh.enc
-
-
-# Внутренние файлы AI-разработки
+# Скрипт автоматизации и рабочие файлы AI
+auto-dev.sh
 TASKS.md
 AGENTS.md
