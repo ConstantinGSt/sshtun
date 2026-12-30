@@ -1,9 +1,10 @@
-# sshtun
+# ProxySSH
 
 **English** | [Русский](README_RU.md)
 
-**sshtun** is a minimalistic Open Source Android client for creating a secure SSH tunnel (SOCKS5 over SSH + tun2socks) to **your own VPS server** with split tunneling (Split Tunneling / GeoIP) support.
+**ProxySSH** is a minimalistic Open Source Android client for creating a secure SSH tunnel (SOCKS5 over SSH + tun2socks) to **your own VPS server** with split tunneling (Split Tunneling / GeoIP) support.
 
+> Neutral technical positioning: this project is a general-purpose SSH tunneling client for secure access to your own infrastructure. It is intended to be used in compliance with applicable laws and your server provider's terms.
 
 ## Key facts
 
@@ -22,12 +23,67 @@
 5. **hev-socks5-tunnel** (`tun2socks`) forwards TUN packets to the local SOCKS5 proxy.
 6. **TunnelDiagnostics** can optionally perform a connectivity check through the local SOCKS5 proxy (`https://www.google.com/generate_204`) after connect / on user request.
 
-## Security model (what the app can and cannot do)
+#### Traffic Flow
 
-- Can: establish an SSH connection to your server and forward TCP traffic through a local SOCKS5 tunnel.
-- Cannot: execute remote commands, open an interactive shell, use SFTP/SCP, or manage files on the server (no `exec`/`shell`/`sftp`/`subsystem` channels in code; covered by a unit test).
-- Stores secrets (password/private key/passphrase) in an isolated vault (`SecretVaultManager`) backed by Android Keystore / AES-GCM; secrets are not written to logs.
-- Exports/imports profiles as JSON only when the user explicitly requests it; exported files may contain secrets and must be handled carefully.
+```text
+[ Device Applications ]
+       │
+       ├──► Traffic to Russia (RU) or Iran (IR) IP ranges
+       │         └─► Excluded in GeoIpRouter -> routed DIRECTLY via Wi-Fi / LTE
+       │
+       └──► All other global traffic
+                 ▼
+       [ Android VpnService (TUN) ] ──► [ HevSocks5TunnelEngine ]
+                                                │
+                 ┌──────────────────────────────┴──────────────────────────────┐
+                 ▼ (DNS port 53)                                               ▼ (TCP traffic)
+       [ LocalDnsProxy :1053 ] ───► [ Local SOCKS5 :10808 ] ◄──────────────────┘
+                                                │
+                                                ▼
+                                    [ SshTunnelManager (JSch) ]
+                                    (`direct-tcpip` only, no shell/exec)
+                                                │
+                                                ▼
+                                       [ Target SSH Server ]
+```
+
+#### Project Structure
+
+```text
+sshtun/
+├── Dockerfile                        # Isolated JDK 17 + Android SDK 34 build environment
+├── SECURITY_AUDIT.md                 # Static security audit: zero telemetry & tunnel-only verification
+├── README.md / README_RU.md          # Documentation (EN / RU)
+│
+└── app/
+    ├── build.gradle.kts              # Dependencies (Compose, Room, JSch, BouncyCastle, hev-socks5-tunnel)
+    └── src/main/
+        ├── AndroidManifest.xml       # System permissions (INTERNET, FOREGROUND_SERVICE, VpnService)
+        ├── assets/                   # Offline GeoIP routing lists (CIDR blocks for RU and IR)
+        ├── res/                      # Adaptive vector icon & localization resources (EN / RU)
+        └── java/com/proxyssh/
+            ├── data/
+            │   ├── crypto/           # SecretVaultManager: 5 randomized cipher suites (AES-GCM, ChaCha20, etc.) + dynamic salt
+            │   ├── db/               # Room Database: server profile metadata and lock state
+            │   ├── geoip/            # GeoIpRouter: CIDR parsing, route aggregation, and RU/IR bypass
+            │   ├── repository/       # ServerRepository: combines Room DB and encrypted SecretVaultManager
+            │   └── transfer/         # ProfileExportCrypto: password-protected `.sshtun.enc` export/import (PBKDF2 + AES-GCM)
+            ├── domain/model/         # Domain models (ServerProfile, AuthType, VpnState)
+            ├── service/
+            │   ├── ssh/              # SshTunnelManager & Socks5Upstream: JSch session (`direct-tcpip` only),
+            │   │                     # local SOCKS5 (:10808), QUIC (UDP:443) fast TCP fallback & Keep-Alive
+            │   ├── dns/              # LocalDnsProxy (:1053): DNS-over-TCP relay through SSH tunnel
+            │   └── vpn/              # SshVpnService & HevSocks5TunnelEngine: TUN interface & native `hev-socks5-tunnel`
+            ├── ui/                   # Jetpack Compose UI (MainScreen, SettingsScreen, ServerEditScreen)
+            └── util/                 # AppLogger (live log), NetMonitor (socket audit), TunnelDiagnostics (latency test)
+```
+
+## Security model & diagnostics
+
+- **Tunnel-only capability:** Can establish an SSH connection to your server and forward TCP traffic through a local SOCKS5 tunnel. Cannot execute remote commands, open an interactive shell, use SFTP/SCP, or manage files on the server (covered by a unit test).
+- **Encrypted local vault (`SecretVaultManager`):** Secrets (password/private key/passphrase) are encrypted using one of 5 randomized cipher suites backed by Android Keystore and a dynamic salt bound to server parameters. After the first successful connection, secrets are locked (`isLocked = true`) and never displayed again in the UI.
+- **Password-protected profile export (`.sshtun.enc`):** Profiles can be exported to `Downloads` encrypted with a user-defined password (`PBKDF2WithHmacSHA256` + `AES-256-GCM`) for safe transfer across devices.
+- **Live console & session log in `Downloads`:** The main screen includes a real-time log console. On each launch/session, logs are also written to **`Downloads/ProxySSH_session.log`** (capped at the **last 500 lines** of the current session and overwritten on each new start). `AppLogger` automatically strips and masks passwords, private SSH keys, passphrases, and server IP addresses (`[REDACTED_IP]`) before displaying or saving logs.
 
 ## VPS hardening guide: isolated tunnel-only user
 
@@ -111,66 +167,3 @@ The full list of network connections initiated by the app and the source-code au
 ## License
 
 This project is distributed under the license specified in the repository (add a `LICENSE` file before publishing if needed).
-
----
-
-## Project Structure & Architecture
-
-```text
-sshtun/
-├── Dockerfile                        # Isolated JDK 17 + Android SDK 34 build environment
-├── SECURITY_AUDIT.md                 # Static security audit: zero telemetry & tunnel-only verification
-├── README.md / README_RU.md          # Documentation (EN / RU)
-│
-└── app/
-    ├── build.gradle.kts              # Dependencies (Compose, Room, JSch, BouncyCastle, hev-socks5-tunnel)
-    └── src/main/
-        ├── AndroidManifest.xml       # System permissions (INTERNET, FOREGROUND_SERVICE, VpnService)
-        ├── assets/                   # Offline GeoIP routing lists (CIDR blocks for RU and IR)
-        ├── res/                      # Adaptive vector icon & localization resources (EN / RU)
-        └── java/com/proxyssh/
-            ├── data/
-            │   ├── crypto/           # SecretVaultManager: 5 randomized cipher suites (AES-GCM, ChaCha20, etc.) + dynamic salt
-            │   ├── db/               # Room Database: server profile metadata and lock state
-            │   ├── geoip/            # GeoIpRouter: CIDR parsing, route aggregation, and RU/IR bypass
-            │   ├── repository/       # ServerRepository: combines Room DB and encrypted SecretVaultManager
-            │   └── transfer/         # ProfileExportCrypto: password-protected `.sshtun.enc` export/import (PBKDF2 + AES-GCM)
-            ├── domain/model/         # Domain models (ServerProfile, AuthType, VpnState)
-            ├── service/
-            │   ├── ssh/              # SshTunnelManager & Socks5Upstream: JSch session (`direct-tcpip` only),
-            │   │                     # local SOCKS5 (:10808), QUIC (UDP:443) fast TCP fallback & Keep-Alive
-            │   ├── dns/              # LocalDnsProxy (:1053): DNS-over-TCP relay through SSH tunnel
-            │   └── vpn/              # SshVpnService & HevSocks5TunnelEngine: TUN interface & native `hev-socks5-tunnel`
-            ├── ui/                   # Jetpack Compose UI (MainScreen, SettingsScreen, ServerEditScreen)
-            └── util/                 # AppLogger (live log), NetMonitor (socket audit), TunnelDiagnostics (latency test)
-```
-
-### Traffic Flow
-
-```text
-[ Device Applications ]
-       │
-       ├──► Traffic to Russia (RU) or Iran (IR) IP ranges
-       │         └─► Excluded in GeoIpRouter -> routed DIRECTLY via Wi-Fi / LTE
-       │
-       └──► All other global traffic
-                 ▼
-       [ Android VpnService (TUN) ] ──► [ HevSocks5TunnelEngine ]
-                                                │
-                 ┌──────────────────────────────┴──────────────────────────────┐
-                 ▼ (DNS port 53)                                               ▼ (TCP traffic)
-       [ LocalDnsProxy :1053 ] ───► [ Local SOCKS5 :10808 ] ◄──────────────────┘
-                                                │
-                                                ▼
-                                    [ SshTunnelManager (JSch) ]
-                                    (`direct-tcpip` only, no shell/exec)
-                                                │
-                                                ▼
-                                       [ Target SSH Server ]
-```
-
-## Diagnostics & Session Logging
-
-* **Live UI Console:** The main screen displays a real-time connection log right below the main power button.
-* **Automatic Export to `Downloads`:** On each launch/session, logs are written to **`Downloads/ProxySSH_session.log`** (capped at the **last 500 lines** of the current session and overwritten on each new start so storage is never bloated).
-* **Sensitive Data Redaction:** `AppLogger` automatically strips and masks passwords, private SSH keys, passphrases, and server IP addresses (`[REDACTED_IP]`) before displaying or writing logs to disk, making the log file safe to share for troubleshooting.
